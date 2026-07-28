@@ -100,6 +100,30 @@ public final class Connection: Sendable {
     }
   }
   
+  /// Asks DuckDB to abort whatever this connection is currently executing.
+  ///
+  /// Sets the client context's interrupt flag. `PipelineExecutor` checks it once
+  /// per chunk, in the operator loop, and at every `StartOperator`, and throws
+  /// `InterruptException` — so an in-flight statement fails fast instead of
+  /// running to completion. The interrupted `query`/`execute` call throws
+  /// ``DatabaseError/connectionQueryError(reason:)`` with DuckDB's own
+  /// "INTERRUPT" message.
+  ///
+  /// Intended to be called from a DIFFERENT thread than the one blocked in
+  /// `query`/`execute`; that is the only way it can be useful, and it is what
+  /// the underlying flag is designed for. A no-op when nothing is running, and
+  /// safe after the statement has already finished.
+  ///
+  /// Added for Loupe (github.com/multiplegeorges/duckdb-swift, branch
+  /// `loupe-interrupt-1.1.3`): upstream 1.1.3 surfaces no cancellation, and
+  /// `duckdb_interrupt` is unreachable from outside this module because
+  /// `Cduckdb` is imported `@_implementationOnly`, `ptr` is private, and
+  /// `Cduckdb` is not a package product. No Cduckdb type appears in this
+  /// signature, so the implementation-only import is not violated.
+  public func interrupt() {
+    duckdb_interrupt(ptr.pointee)
+  }
+
   func withCConnection<T>(_ body: (duckdb_connection?) throws -> T) rethrows -> T {
     try body(ptr.pointee)
   }
