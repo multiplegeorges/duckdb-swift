@@ -100,6 +100,42 @@ public final class Connection: Sendable {
     }
   }
   
+  /// How far the statement currently running on this connection has got.
+  ///
+  /// Mirrors `duckdb_query_progress`. `percentage` is negative when DuckDB
+  /// cannot estimate — nothing running, or a plan whose cardinality it cannot
+  /// predict — so callers must treat it as "unknown", not as zero.
+  ///
+  /// Requires `SET enable_progress_bar = true` on the connection; DuckDB does
+  /// not track progress otherwise. Consider also `SET enable_progress_bar_print
+  /// = false` (it prints to stdout by default) and `SET progress_bar_time = 0`
+  /// (it otherwise waits 2 s before tracking).
+  public struct Progress: Sendable, Equatable {
+    /// 0...100, or negative when DuckDB has no estimate.
+    public let percentage: Double
+    public let rowsProcessed: UInt64
+    public let totalRowsToProcess: UInt64
+
+    /// Whether `percentage` means anything.
+    public var isKnown: Bool { percentage >= 0 }
+  }
+
+  /// A snapshot of the running statement's progress. Safe to call from a
+  /// DIFFERENT thread than the one blocked in `query`/`execute` — which is the
+  /// only way it is useful, and the same reason `interrupt()` exists.
+  ///
+  /// Added for Loupe alongside `interrupt()`: upstream 1.1.3 surfaces neither,
+  /// and `duckdb_query_progress` is unreachable from outside this module for
+  /// the same reasons (`Cduckdb` is `@_implementationOnly`, `ptr` is private,
+  /// `Cduckdb` is not a package product). No Cduckdb type appears in this
+  /// signature.
+  public func queryProgress() -> Progress {
+    let raw = duckdb_query_progress(ptr.pointee)
+    return Progress(percentage: raw.percentage,
+                    rowsProcessed: raw.rows_processed,
+                    totalRowsToProcess: raw.total_rows_to_process)
+  }
+
   /// Asks DuckDB to abort whatever this connection is currently executing.
   ///
   /// Sets the client context's interrupt flag. `PipelineExecutor` checks it once
