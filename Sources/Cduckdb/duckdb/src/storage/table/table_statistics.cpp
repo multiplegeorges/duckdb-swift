@@ -20,7 +20,8 @@ void TableStatistics::Initialize(const vector<LogicalType> &types, PersistentTab
 		table_sample = make_uniq<ReservoirSample>(static_cast<idx_t>(FIXED_SAMPLE_SIZE));
 	}
 	if (column_stats.size() != types.size()) { // LCOV_EXCL_START
-		throw IOException("Table statistics column count is not aligned with table column count. Corrupt file?");
+		throw DataCorruptionException(
+		    "Table statistics column count is not aligned with table column count. Corrupt file?");
 	} // LCOV_EXCL_STOP
 }
 
@@ -28,6 +29,8 @@ void TableStatistics::InitializeEmpty(const TableStatistics &other) {
 	D_ASSERT(Empty());
 	D_ASSERT(!table_sample);
 
+	// hold other's lock while reading its stats - a concurrent ANALYZE/VACUUM can replace them (e.g. SetDistinct)
+	lock_guard<mutex> l(*other.stats_lock);
 	stats_lock = make_shared_ptr<mutex>();
 	if (other.table_sample) {
 		D_ASSERT(other.table_sample->type == SampleType::RESERVOIR_SAMPLE);

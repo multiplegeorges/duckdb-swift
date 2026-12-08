@@ -24,15 +24,17 @@ public:
 	static constexpr const LogicalOperatorType TYPE = LogicalOperatorType::LOGICAL_COPY_TO_FILE;
 
 public:
-	LogicalCopyToFile(CopyFunction function, unique_ptr<FunctionData> bind_data, unique_ptr<CopyInfo> copy_info)
+	LogicalCopyToFile(CopyFunction function, unique_ptr<FunctionData> bind_data, unique_ptr<CopyInfo> copy_info,
+	                  TableIndex table_index)
 	    : LogicalOperator(LogicalOperatorType::LOGICAL_COPY_TO_FILE), function(std::move(function)),
-	      bind_data(std::move(bind_data)), copy_info(std::move(copy_info)) {
+	      bind_data(std::move(bind_data)), copy_info(std::move(copy_info)), table_index(table_index) {
 	}
 
 public:
 	CopyFunction function;
 	unique_ptr<FunctionData> bind_data;
 	unique_ptr<CopyInfo> copy_info;
+	TableIndex table_index;
 
 	std::string file_path;
 	bool use_tmp_file;
@@ -54,9 +56,16 @@ public:
 	PreserveOrderType preserve_order = PreserveOrderType::AUTOMATIC;
 	vector<idx_t> partition_columns;
 	vector<BoundOrderByNode> order_columns;
+	//! Directory of a partition's files relative to file_path (see PhysicalCopyToFile)
+	unique_ptr<Expression> partition_path_expression;
+	//! Statistics of the partition columns as derived by the optimizer (not serialized)
+	vector<unique_ptr<BaseStatistics>> partition_stats;
 
 	vector<Identifier> names;
 	vector<LogicalType> expected_types;
+	//! The names and types of the copied query before the copy function changes them, for RETURN_COLUMN_TYPES
+	vector<Identifier> query_names;
+	vector<LogicalType> query_types;
 
 public:
 	vector<ColumnBinding> GetColumnBindings() override;
@@ -67,6 +76,7 @@ public:
 	                                                     const vector<idx_t> &part_cols, bool write_part_cols);
 	static vector<Identifier> GetNamesWithoutPartitions(const vector<Identifier> &col_names,
 	                                                    const vector<column_t> &part_cols, bool write_part_cols);
+	vector<TableIndex> GetTableIndex() const override;
 
 protected:
 	void ResolveTypes() override {

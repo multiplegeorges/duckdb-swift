@@ -13,6 +13,44 @@
 
 namespace duckdb {
 
+class VolatileExpressionCounter : public LogicalOperatorVisitor {
+public:
+	static idx_t HasVolatiles(LogicalOperator &op) {
+		VolatileExpressionCounter counter;
+		counter.VisitOperator(op);
+		return counter.volatiles;
+	}
+
+	VolatileExpressionCounter() {
+	}
+
+	void VisitExpression(unique_ptr<Expression> *expression) override {
+		volatiles += (*expression)->IsVolatile();
+		LogicalOperatorVisitor::VisitExpression(expression);
+	}
+
+	idx_t volatiles = 0;
+};
+
+//	Rows that tie on the argument ordering have equal arguments, so the frame ordering cannot change the result
+static bool FrameOrderIsRedundant(const BoundWindowExpression &w_expr) {
+	if (w_expr.ArgOrders().empty()) {
+		return false;
+	}
+
+	vector<reference<Expression>> order_refs;
+	order_refs.reserve(w_expr.ArgOrders().size());
+	for (auto &order : w_expr.ArgOrders()) {
+		order_refs.emplace_back(*order.expression);
+	}
+	for (auto &arg : w_expr.GetChildren()) {
+		if (!BaseSelectBinder::IsFunctionallyDependent(arg, order_refs)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool IsOrderableDistinctAggregate(const BoundWindowExpression &w_expr) {
 	//	If the aggregate is order-sensitive and distinct,
 	//	then the ORDER BYs need to be functional dependencies of the arguments.
@@ -28,15 +66,14 @@ static bool IsOrderableDistinctAggregate(const BoundWindowExpression &w_expr) {
 		arg_refs.emplace_back(*arg);
 	}
 	bool in_args = true;
-
-	if (!w_expr.ArgOrders().empty()) {
-		for (auto &order : w_expr.ArgOrders()) {
-			in_args &= BaseSelectBinder::IsFunctionallyDependent(order.expression, arg_refs);
-		}
-	} else if (!w_expr.OrderBy().empty()) {
-		for (auto &order : w_expr.OrderBy()) {
-			in_args &= BaseSelectBinder::IsFunctionallyDependent(order.expression, arg_refs);
-		}
+	for (auto &order : w_expr.ArgOrders()) {
+		in_args &= BaseSelectBinder::IsFunctionallyDependent(order.expression, arg_refs);
+	}
+	if (FrameOrderIsRedundant(w_expr)) {
+		return in_args;
+	}
+	for (auto &order : w_expr.OrderBy()) {
+		in_args &= BaseSelectBinder::IsFunctionallyDependent(order.expression, arg_refs);
 	}
 
 	return in_args;
@@ -66,27 +103,28 @@ static unique_ptr<Expression> TranslateAggregate(ClientContext &client, const Bo
 	const auto aggr_ordered = (agg_func.GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT);
 	auto result = make_uniq<BoundAggregateExpression>(std::move(agg_func), std::move(children), std::move(filter),
 	                                                  std::move(bind_info), aggr_type);
+	result->SetReturnType(w_expr.GetReturnType());
 
 	if (!aggr_ordered) {
 		//	ORDER BY is a NOP, so drop it.
 		return std::move(result);
 	}
 
-	if (!w_expr.ArgOrders().empty()) {
-		result->GetOrderBysMutable() = make_uniq<BoundOrderModifier>();
-		auto &orders = result->GetOrderBysMutable()->orders;
-		for (auto &order : w_expr.ArgOrders()) {
-			auto order_copy = order.Copy();
-			orders.emplace_back(std::move(order_copy));
-		}
-	} else if (!w_expr.OrderBy().empty()) {
-		//	If the frame was ordered, copy the frame ordering to the aggregate function
-		result->GetOrderBysMutable() = make_uniq<BoundOrderModifier>();
-		auto &orders = result->GetOrderBysMutable()->orders;
-		for (auto &order : w_expr.OrderBy()) {
-			auto order_copy = order.Copy();
-			orders.emplace_back(std::move(order_copy));
-		}
+	if (w_expr.ArgOrders().empty() && w_expr.OrderBy().empty()) {
+		return std::move(result);
+	}
+
+	//	The frame ordering breaks ties in the argument ordering
+	result->GetOrderBysMutable() = make_uniq<BoundOrderModifier>();
+	auto &orders = result->GetOrderBysMutable()->orders;
+	for (auto &order : w_expr.ArgOrders()) {
+		orders.emplace_back(order.Copy());
+	}
+	if (FrameOrderIsRedundant(w_expr)) {
+		return std::move(result);
+	}
+	for (auto &order : w_expr.OrderBy()) {
+		orders.emplace_back(order.Copy());
 	}
 
 	return std::move(result);
@@ -179,6 +217,11 @@ unique_ptr<LogicalOperator> WindowSelfJoinOptimizer::OptimizeInternal(unique_ptr
 
 		// Check recursively
 		window.children[0] = OptimizeInternal(std::move(window.children[0]), replacer);
+
+		//	We cannot perform self-join when there are volatile functions below us.
+		if (VolatileExpressionCounter::HasVolatiles(window)) {
+			return op;
+		}
 
 		if (!CanOptimize(*window.children[0])) {
 			return op;

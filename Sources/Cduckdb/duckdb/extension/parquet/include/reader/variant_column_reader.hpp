@@ -34,7 +34,8 @@ public:
 public:
 	ColumnReader &GetChildReader(idx_t child_idx);
 
-	void InitializeRead(idx_t row_group_idx_p, const vector<ColumnChunk> &columns, TProtocol &protocol_p) override;
+	void InitializeRead(idx_t row_group_idx_p, idx_t row_group_num_rows, const vector<ColumnChunk> &columns,
+	                    TProtocol &protocol_p) override;
 
 	idx_t Read(ColumnReaderInput &input, Vector &result) override;
 
@@ -44,8 +45,9 @@ public:
 	idx_t GroupRowsAvailable() override;
 	void Convert(Vector &metadata, Vector &group, Vector &result, idx_t count);
 	void PrepareChunk(DataChunk &chunk, idx_t &capacity, const vector<LogicalType> &types, idx_t count);
-	uint64_t TotalCompressedSize() override;
+	void GatherColumnChunks(unordered_set<idx_t> &column_chunks) override;
 	void RegisterPrefetch(ThriftFileTransport &transport, bool allow_merge) override;
+	void InitializePageIndex(const ParquetRowGroupPageIndex &page_index) override;
 	static bool TypedValueLayoutToType(const LogicalType &typed_value, LogicalType &logical_type);
 
 protected:

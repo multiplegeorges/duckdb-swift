@@ -18,28 +18,32 @@
 
 namespace duckdb {
 
-TimestampComponents ICUHelpers::GetComponents(timestamp_tz_t ts, icu::Calendar *calendar) {
+TimestampComponents ICUHelpers::GetComponents(timestamp_tz_t ts, Calendar *calendar) {
 	// Get the parts in the given time zone
 	uint64_t micros = ICUDateFunc::SetTime(calendar, ts);
 
 	TimestampComponents ts_data;
-	ts_data.year = ICUDateFunc::ExtractField(calendar, UCAL_EXTENDED_YEAR);
-	ts_data.month = ICUDateFunc::ExtractField(calendar, UCAL_MONTH) + 1;
-	ts_data.day = ICUDateFunc::ExtractField(calendar, UCAL_DATE);
+	ts_data.year = ICUDateFunc::ExtractField(calendar, CAL_EXTENDED_YEAR);
+	ts_data.month = ICUDateFunc::ExtractField(calendar, CAL_MONTH) + 1;
+	ts_data.day = ICUDateFunc::ExtractField(calendar, CAL_DATE);
 
-	ts_data.hour = ICUDateFunc::ExtractField(calendar, UCAL_HOUR_OF_DAY);
-	ts_data.minute = ICUDateFunc::ExtractField(calendar, UCAL_MINUTE);
-	ts_data.second = ICUDateFunc::ExtractField(calendar, UCAL_SECOND);
+	ts_data.hour = ICUDateFunc::ExtractField(calendar, CAL_HOUR_OF_DAY);
+	ts_data.minute = ICUDateFunc::ExtractField(calendar, CAL_MINUTE);
+	ts_data.second = ICUDateFunc::ExtractField(calendar, CAL_SECOND);
 	ts_data.microsecond = UnsafeNumericCast<int32_t>(
-	    ICUDateFunc::ExtractField(calendar, UCAL_MILLISECOND) * Interval::MICROS_PER_MSEC + micros);
+	    ICUDateFunc::ExtractField(calendar, CAL_MILLISECOND) * Interval::MICROS_PER_MSEC + micros);
 	ts_data.nanosecond = 0;
 	return ts_data;
 }
 
-TimestampComponents ICUHelpers::GetComponents(timestamp_tz_ns_t tsns, icu::Calendar *calendar) {
+TimestampComponents ICUHelpers::GetComponents(timestamp_tz_ns_t tsns, Calendar *calendar) {
 	// Get the parts in the given time zone
-	auto ts_data = GetComponents(timestamp_tz_t(tsns.value / Interval::NANOS_PER_MICRO), calendar);
-	ts_data.nanosecond = tsns.value % Interval::NANOS_PER_MICRO;
+	int64_t micros;
+	int64_t nanos;
+	Timestamp::SplitTime(tsns.value, Interval::NANOS_PER_MICRO, micros, nanos);
+
+	auto ts_data = GetComponents(timestamp_tz_t(micros), calendar);
+	ts_data.nanosecond = UnsafeNumericCast<int16_t>(nanos);
 	return ts_data;
 }
 
@@ -88,50 +92,50 @@ struct ICUStrptime : public ICUDateFunc {
 		}
 	}
 
-	static uint64_t ToMicros(icu::Calendar *calendar, const ParseResult &parsed, const StrpTimeFormat &format) {
+	static uint64_t ToMicros(Calendar *calendar, const ParseResult &parsed, const StrpTimeFormat &format) {
 		// Get the parts in the current time zone
 		uint64_t micros = parsed.GetMicros();
-		calendar->set(UCAL_EXTENDED_YEAR, parsed.data[0]); // strptime doesn't understand eras
-		calendar->set(UCAL_MONTH, parsed.data[1] - 1);
-		calendar->set(UCAL_DATE, parsed.data[2]);
-		calendar->set(UCAL_HOUR_OF_DAY, parsed.data[3]);
-		calendar->set(UCAL_MINUTE, parsed.data[4]);
-		calendar->set(UCAL_SECOND, parsed.data[5]);
-		calendar->set(UCAL_MILLISECOND, UnsafeNumericCast<int32_t>(micros / Interval::MICROS_PER_MSEC));
+		calendar->Set(CAL_EXTENDED_YEAR, parsed.data[0]); // strptime doesn't understand eras
+		calendar->Set(CAL_MONTH, parsed.data[1] - 1);
+		calendar->Set(CAL_DATE, parsed.data[2]);
+		calendar->Set(CAL_HOUR_OF_DAY, parsed.data[3]);
+		calendar->Set(CAL_MINUTE, parsed.data[4]);
+		calendar->Set(CAL_SECOND, parsed.data[5]);
+		calendar->Set(CAL_MILLISECOND, UnsafeNumericCast<int32_t>(micros / Interval::MICROS_PER_MSEC));
 		micros %= Interval::MICROS_PER_MSEC;
 
 		// This overrides the TZ setting, so only use it if an offset was parsed.
 		// Note that we don't bother/worry about the DST setting because the two just combine.
 		if (format.HasFormatSpecifier(StrTimeSpecifier::UTC_OFFSET)) {
-			calendar->set(UCAL_ZONE_OFFSET, UnsafeNumericCast<int32_t>(parsed.data[7] * Interval::MSECS_PER_SEC));
+			calendar->Set(CAL_ZONE_OFFSET, UnsafeNumericCast<int32_t>(parsed.data[7] * Interval::MSECS_PER_SEC));
 		}
 
 		return micros;
 	}
 
-	static uint64_t ToNanos(icu::Calendar *calendar, const ParseResult &parsed, const StrpTimeFormat &format) {
+	static uint64_t ToNanos(Calendar *calendar, const ParseResult &parsed, const StrpTimeFormat &format) {
 		// Get the parts in the current time zone
 		uint64_t nanos = parsed.data[6];
-		calendar->set(UCAL_EXTENDED_YEAR, parsed.data[0]); // strptime doesn't understand eras
-		calendar->set(UCAL_MONTH, parsed.data[1] - 1);
-		calendar->set(UCAL_DATE, parsed.data[2]);
-		calendar->set(UCAL_HOUR_OF_DAY, parsed.data[3]);
-		calendar->set(UCAL_MINUTE, parsed.data[4]);
-		calendar->set(UCAL_SECOND, parsed.data[5]);
-		calendar->set(UCAL_MILLISECOND, UnsafeNumericCast<int32_t>(nanos / Interval::NANOS_PER_MSEC));
+		calendar->Set(CAL_EXTENDED_YEAR, parsed.data[0]); // strptime doesn't understand eras
+		calendar->Set(CAL_MONTH, parsed.data[1] - 1);
+		calendar->Set(CAL_DATE, parsed.data[2]);
+		calendar->Set(CAL_HOUR_OF_DAY, parsed.data[3]);
+		calendar->Set(CAL_MINUTE, parsed.data[4]);
+		calendar->Set(CAL_SECOND, parsed.data[5]);
+		calendar->Set(CAL_MILLISECOND, UnsafeNumericCast<int32_t>(nanos / Interval::NANOS_PER_MSEC));
 		nanos %= Interval::NANOS_PER_MSEC;
 
 		// This overrides the TZ setting, so only use it if an offset was parsed.
 		// Note that we don't bother/worry about the DST setting because the two just combine.
 		if (format.HasFormatSpecifier(StrTimeSpecifier::UTC_OFFSET)) {
-			calendar->set(UCAL_ZONE_OFFSET, UnsafeNumericCast<int32_t>(parsed.data[7] * Interval::MSECS_PER_SEC));
+			calendar->Set(CAL_ZONE_OFFSET, UnsafeNumericCast<int32_t>(parsed.data[7] * Interval::MSECS_PER_SEC));
 		}
 
 		return nanos;
 	}
 
-	static inline void ParseOne(icu::Calendar *calendar, string_t input, vector<StrpTimeFormat> &formats,
-	                            timestamp_tz_t &result) {
+	static inline void ParseOne(Calendar *calendar, CalendarCacheState &cache, string_t input,
+	                            vector<StrpTimeFormat> &formats, timestamp_tz_t &result) {
 		ParseResult parsed;
 		for (auto &format : formats) {
 			if (format.Parse(input, parsed)) {
@@ -139,12 +143,9 @@ struct ICUStrptime : public ICUDateFunc {
 					result = timestamp_tz_t(parsed.ToTimestamp());
 					return;
 				} else {
-					// Set TZ first, if any.
-					if (!parsed.tz.empty()) {
-						SetTimeZone(calendar, parsed.tz);
-					}
-
-					result = GetTime(calendar, ToMicros(calendar, parsed, format));
+					// Use the calendar of the parsed time zone, if any - the shared calendar keeps the session zone
+					auto row_calendar = parsed.tz.empty() ? calendar : cache.GetCalendar(parsed.tz);
+					result = GetTime(row_calendar, ToMicros(row_calendar, parsed, format));
 					return;
 				}
 			}
@@ -153,8 +154,8 @@ struct ICUStrptime : public ICUDateFunc {
 		throw InvalidInputException(parsed.FormatError(input, formats[0].format_specifier));
 	}
 
-	static inline void ParseOne(icu::Calendar *calendar, string_t input, vector<StrpTimeFormat> &formats,
-	                            timestamp_tz_ns_t &result) {
+	static inline void ParseOne(Calendar *calendar, CalendarCacheState &cache, string_t input,
+	                            vector<StrpTimeFormat> &formats, timestamp_tz_ns_t &result) {
 		ParseResult parsed;
 		for (auto &format : formats) {
 			if (format.Parse(input, parsed)) {
@@ -162,11 +163,9 @@ struct ICUStrptime : public ICUDateFunc {
 					result.value = parsed.ToTimestamp().value;
 					return;
 				} else {
-					// Set TZ first, if any.
-					if (!parsed.tz.empty()) {
-						SetTimeZone(calendar, parsed.tz);
-					}
-					result = GetTimeNS(calendar, ToNanos(calendar, parsed, format));
+					// Use the calendar of the parsed time zone, if any - the shared calendar keeps the session zone
+					auto row_calendar = parsed.tz.empty() ? calendar : cache.GetCalendar(parsed.tz);
+					result = GetTimeNS(row_calendar, ToNanos(row_calendar, parsed, format));
 					return;
 				}
 			}
@@ -183,27 +182,29 @@ struct ICUStrptime : public ICUDateFunc {
 
 		auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 		auto &info = func_expr.BindInfo()->Cast<ICUStrptimeBindData>();
-		CalendarPtr calendar_ptr(info.calendar->clone());
+		auto &cache = ExecuteFunctionState::GetFunctionState(state)->Cast<CalendarCacheState>();
+		CalendarPtr calendar_ptr(info.calendar->Copy());
 		auto calendar = calendar_ptr.get();
 
 		D_ASSERT(fmt_arg.GetVectorType() == VectorType::CONSTANT_VECTOR);
 		UnaryExecutor::Execute<string_t, T>(str_arg, result, [&](string_t input) {
 			T parsed;
-			ParseOne(calendar, input, info.formats, parsed);
+			ParseOne(calendar, cache, input, info.formats, parsed);
 			return parsed;
 		});
 	}
 
-	static inline bool TryParseOne(icu::Calendar *calendar, string_t input, vector<StrpTimeFormat> &formats,
-	                               timestamp_tz_t &result) {
+	static inline bool TryParseOne(Calendar *calendar, CalendarCacheState &cache, string_t input,
+	                               vector<StrpTimeFormat> &formats, timestamp_tz_t &result) {
 		ParseResult parsed;
 		for (auto &format : formats) {
 			if (format.Parse(input, parsed)) {
 				if (parsed.is_special) {
 					result.value = parsed.ToTimestamp().value;
 					return true;
-				} else if (parsed.tz.empty() || TrySetTimeZone(calendar, parsed.tz)) {
-					if (TryGetTime(calendar, ToMicros(calendar, parsed, format), result)) {
+				} else {
+					auto row_calendar = parsed.tz.empty() ? calendar : cache.TryGetCalendar(parsed.tz);
+					if (row_calendar && TryGetTime(row_calendar, ToMicros(row_calendar, parsed, format), result)) {
 						return true;
 					}
 				}
@@ -213,16 +214,17 @@ struct ICUStrptime : public ICUDateFunc {
 		return false;
 	}
 
-	static inline bool TryParseOne(icu::Calendar *calendar, string_t input, vector<StrpTimeFormat> &formats,
-	                               timestamp_tz_ns_t &result) {
+	static inline bool TryParseOne(Calendar *calendar, CalendarCacheState &cache, string_t input,
+	                               vector<StrpTimeFormat> &formats, timestamp_tz_ns_t &result) {
 		ParseResult parsed;
 		for (auto &format : formats) {
 			if (format.Parse(input, parsed)) {
 				if (parsed.is_special) {
 					result.value = parsed.ToTimestamp().value;
 					return true;
-				} else if (parsed.tz.empty() || TrySetTimeZone(calendar, parsed.tz)) {
-					if (TryGetTimeNS(calendar, ToNanos(calendar, parsed, format), result)) {
+				} else {
+					auto row_calendar = parsed.tz.empty() ? calendar : cache.TryGetCalendar(parsed.tz);
+					if (row_calendar && TryGetTimeNS(row_calendar, ToNanos(row_calendar, parsed, format), result)) {
 						return true;
 					}
 				}
@@ -240,7 +242,8 @@ struct ICUStrptime : public ICUDateFunc {
 
 		auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 		auto &info = func_expr.BindInfo()->Cast<ICUStrptimeBindData>();
-		CalendarPtr calendar_ptr(info.calendar->clone());
+		auto &cache = ExecuteFunctionState::GetFunctionState(state)->Cast<CalendarCacheState>();
+		CalendarPtr calendar_ptr(info.calendar->Copy());
 		auto calendar = calendar_ptr.get();
 
 		D_ASSERT(fmt_arg.GetVectorType() == VectorType::CONSTANT_VECTOR);
@@ -250,7 +253,7 @@ struct ICUStrptime : public ICUDateFunc {
 		} else {
 			UnaryExecutor::Execute<string_t, T>(str_arg, result, [&](string_t input) -> optional<T> {
 				T result;
-				if (TryParseOne(calendar, input, info.formats, result)) {
+				if (TryParseOne(calendar, cache, input, info.formats, result)) {
 					return result;
 				}
 				return nullopt;
@@ -290,7 +293,9 @@ struct ICUStrptime : public ICUDateFunc {
 					function = is_try ? TryParse<timestamp_tz_ns_t> : Parse<timestamp_tz_ns_t>;
 				}
 				bound_function.SetFunctionCallback(function);
+				bound_function.SetInitStateCallback(InitCalendarCache);
 				bound_function.SetReturnType(has_ns ? LogicalType::TIMESTAMP_TZ_NS : LogicalType::TIMESTAMP_TZ);
+				bound_function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 				return make_uniq<ICUStrptimeBindData>(context, format);
 			}
 		} else if (format_value.type() == LogicalType::LIST(LogicalType::VARCHAR)) {
@@ -317,7 +322,9 @@ struct ICUStrptime : public ICUDateFunc {
 					function = is_try ? TryParse<timestamp_tz_ns_t> : Parse<timestamp_tz_ns_t>;
 				}
 				bound_function.SetFunctionCallback(function);
+				bound_function.SetInitStateCallback(InitCalendarCache);
 				bound_function.SetReturnType(has_ns ? LogicalType::TIMESTAMP_TZ_NS : LogicalType::TIMESTAMP_TZ);
+				bound_function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 				return make_uniq<ICUStrptimeBindData>(context, formats);
 			}
 		}
@@ -336,7 +343,7 @@ struct ICUStrptime : public ICUDateFunc {
 		auto &functions = scalar_function.functions.functions;
 		optional_idx best_index;
 		for (idx_t i = 0; i < functions.size(); i++) {
-			const auto &sig = functions[i].GetSignature();
+			const auto &sig = functions[i]->GetSignature();
 			if (sig.GetParameterCount() != types.size()) {
 				continue;
 			}
@@ -358,9 +365,11 @@ struct ICUStrptime : public ICUDateFunc {
 		if (!best_index.IsValid()) {
 			throw InternalException("ICU - Function for TailPatch not found");
 		}
-		auto &bound_function = functions[best_index.GetIndex()];
-		bind_strptime = bound_function.GetBindCallback();
-		bound_function.SetBindCallback(StrpTimeBindFunction);
+		// the overloads are immutable - swap in a patched copy
+		auto patched = make_shared_ptr<ScalarFunction>(*functions[best_index.GetIndex()]);
+		bind_strptime = patched->GetBindCallback();
+		patched->SetBindCallback(StrpTimeBindFunction);
+		functions[best_index.GetIndex()] = std::move(patched);
 	}
 
 	static void AddBinaryTimestampFunction(const Identifier &name, ExtensionLoader &loader) {
@@ -371,7 +380,8 @@ struct ICUStrptime : public ICUDateFunc {
 		TailPatch(name, loader, types);
 	}
 
-	static optional<timestamp_tz_t> VarcharToTimestampTZUS(CalendarPtr &cal, string_t input, CastParameters &parameters,
+	static optional<timestamp_tz_t> VarcharToTimestampTZUS(CalendarPtr &cal, CalendarCacheState &cache, string_t input,
+	                                                       CastParameters &parameters,
 	                                                       optional_ptr<int32_t> nanos = nullptr) {
 		timestamp_t us;
 		const auto str = input.GetData();
@@ -392,18 +402,24 @@ struct ICUStrptime : public ICUDateFunc {
 			// Convert parts to a TZ (default or parsed) if no offset was provided
 			auto calendar = cal.get();
 
-			// Change TZ if one was provided.
+			// Use the calendar of the time zone if one was provided - the shared calendar keeps the session zone
 			if (tz.GetSize()) {
 				string error_msg;
-				SetTimeZone(calendar, tz, &error_msg);
-				if (!error_msg.empty()) {
+				calendar = cache.TryGetCalendar(tz, &error_msg);
+				if (!calendar) {
 					HandleCastError::AssignError(error_msg, parameters);
 					return nullopt;
 				}
 			}
 
 			// Now get the parts in the given time zone
-			return FromNaive(calendar, us);
+			timestamp_tz_t result;
+			string error_msg;
+			if (!TryFromNaive(calendar, us, result, error_msg)) {
+				HandleCastError::AssignError(error_msg, parameters);
+				return nullopt;
+			}
+			return result;
 		}
 
 		return timestamp_tz_t(us);
@@ -412,23 +428,31 @@ struct ICUStrptime : public ICUDateFunc {
 	static bool VarcharToTimestampTZ(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
-		CalendarPtr cal(info.calendar->clone());
+		auto &cache = parameters.local_state->Cast<CalendarCacheState>();
+		CalendarPtr cal(info.calendar->Copy());
 
-		UnaryExecutor::Execute<string_t, timestamp_tz_t>(
-		    source, result, count, [&](string_t input) { return VarcharToTimestampTZUS(cal, input, parameters); });
-		return true;
+		bool all_converted = true;
+		UnaryExecutor::Execute<string_t, timestamp_tz_t>(source, result, count, [&](string_t input) {
+			auto converted = VarcharToTimestampTZUS(cal, cache, input, parameters);
+			all_converted = all_converted && converted;
+			return converted;
+		});
+		return all_converted;
 	}
 
 	static bool VarcharToTimestampTZNS(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
-		CalendarPtr cal(info.calendar->clone());
+		auto &cache = parameters.local_state->Cast<CalendarCacheState>();
+		CalendarPtr cal(info.calendar->Copy());
 
+		bool all_converted = true;
 		UnaryExecutor::Execute<string_t, timestamp_tz_ns_t>(
 		    source, result, count, [&](string_t input) -> optional<timestamp_tz_ns_t> {
 			    int32_t nanos = 0;
-			    auto ts_us = VarcharToTimestampTZUS(cal, input, parameters, &nanos);
+			    auto ts_us = VarcharToTimestampTZUS(cal, cache, input, parameters, &nanos);
 			    if (!ts_us) {
+				    all_converted = false;
 				    return nullopt;
 			    }
 
@@ -436,19 +460,21 @@ struct ICUStrptime : public ICUDateFunc {
 			    timestamp_ns_t result;
 			    if (!Timestamp::TryFromTimestampNanos(us, nanos, result)) {
 				    HandleCastError::AssignError(Timestamp::RangeError(input), parameters);
+				    all_converted = false;
 				    return nullopt;
 			    }
 
 			    return timestamp_tz_ns_t(result);
 		    });
-		return true;
+		return all_converted;
 	}
 
 	static bool VarcharToTimeTZ(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
-		CalendarPtr cal(info.calendar->clone());
+		CalendarPtr cal(info.calendar->Copy());
 
+		bool all_converted = true;
 		UnaryExecutor::Execute<string_t, dtime_tz_t>(
 		    source, result, count, [&](string_t input) -> optional<dtime_tz_t> {
 			    dtime_tz_t result;
@@ -459,15 +485,19 @@ struct ICUStrptime : public ICUDateFunc {
 			    if (!Time::TryConvertTimeTZ(str, len, pos, result, has_offset, false)) {
 				    auto msg = Time::ConversionError(string(str, len));
 				    HandleCastError::AssignError(msg, parameters);
+				    all_converted = false;
 				    return nullopt;
 			    } else if (!has_offset) {
 				    // Convert parts to a TZ (default or parsed) if no offset was provided
 				    auto calendar = cal.get();
 
 				    // Extract the offset from the calendar
-				    auto offset = ExtractField(calendar, UCAL_ZONE_OFFSET);
-				    offset += ExtractField(calendar, UCAL_DST_OFFSET);
-				    offset /= Interval::MSECS_PER_SEC;
+				    int32_t offset;
+				    if (!TryGetTimeTZOffset(calendar, offset)) {
+					    HandleCastError::AssignError(TimeTZOffsetError(offset), parameters);
+					    all_converted = false;
+					    return nullopt;
+				    }
 
 				    // Apply it to the offset +00 time we parsed.
 				    result = dtime_tz_t(result.time(), offset);
@@ -475,7 +505,7 @@ struct ICUStrptime : public ICUDateFunc {
 
 			    return result;
 		    });
-		return true;
+		return all_converted;
 	}
 
 	static BoundCastInfo BindCastFromVarchar(BindCastInput &input, const LogicalType &source,
@@ -484,13 +514,13 @@ struct ICUStrptime : public ICUDateFunc {
 			throw InternalException("Missing context for VARCHAR to TIME/TIMESTAMPTZ cast.");
 		}
 
-		auto cast_data = make_uniq<CastData>(make_uniq<BindData>(*input.context));
+		auto cast_data = BindCastData(input);
 
 		switch (target.id()) {
 		case LogicalTypeId::TIMESTAMP_TZ:
-			return BoundCastInfo(VarcharToTimestampTZ, std::move(cast_data));
+			return BoundCastInfo(VarcharToTimestampTZ, std::move(cast_data), InitCastCalendarCache);
 		case LogicalTypeId::TIMESTAMP_TZ_NS:
-			return BoundCastInfo(VarcharToTimestampTZNS, std::move(cast_data));
+			return BoundCastInfo(VarcharToTimestampTZNS, std::move(cast_data), InitCastCalendarCache);
 		case LogicalTypeId::TIME_TZ:
 			return BoundCastInfo(VarcharToTimeTZ, std::move(cast_data));
 		default:
@@ -516,22 +546,22 @@ struct ICUStrftime : public ICUDateFunc {
 		}
 	}
 
-	static string_t Operation(icu::Calendar *calendar, timestamp_tz_t input, const char *tz_name,
-	                          StrfTimeFormat &format, Vector &result) {
+	static string_t Operation(Calendar *calendar, timestamp_tz_t input, const char *tz_name, StrfTimeFormat &format,
+	                          Vector &result) {
 		// Get the parts in the given time zone
 		uint64_t micros = SetTime(calendar, input);
 
 		int32_t data[8];
-		data[0] = ExtractField(calendar, UCAL_EXTENDED_YEAR); // strftime doesn't understand eras.
-		data[1] = ExtractField(calendar, UCAL_MONTH) + 1;
-		data[2] = ExtractField(calendar, UCAL_DATE);
-		data[3] = ExtractField(calendar, UCAL_HOUR_OF_DAY);
-		data[4] = ExtractField(calendar, UCAL_MINUTE);
-		data[5] = ExtractField(calendar, UCAL_SECOND);
+		data[0] = ExtractField(calendar, CAL_EXTENDED_YEAR); // strftime doesn't understand eras.
+		data[1] = ExtractField(calendar, CAL_MONTH) + 1;
+		data[2] = ExtractField(calendar, CAL_DATE);
+		data[3] = ExtractField(calendar, CAL_HOUR_OF_DAY);
+		data[4] = ExtractField(calendar, CAL_MINUTE);
+		data[5] = ExtractField(calendar, CAL_SECOND);
 		data[6] =
-		    UnsafeNumericCast<int32_t>(ExtractField(calendar, UCAL_MILLISECOND) * Interval::MICROS_PER_MSEC + micros);
+		    UnsafeNumericCast<int32_t>(ExtractField(calendar, CAL_MILLISECOND) * Interval::MICROS_PER_MSEC + micros);
 
-		data[7] = ExtractField(calendar, UCAL_ZONE_OFFSET) + ExtractField(calendar, UCAL_DST_OFFSET);
+		data[7] = ExtractField(calendar, CAL_ZONE_OFFSET) + ExtractField(calendar, CAL_DST_OFFSET);
 		data[7] /= Interval::MSECS_PER_SEC;
 
 		const auto date = Date::FromDate(data[0], data[1], data[2]);
@@ -545,22 +575,22 @@ struct ICUStrftime : public ICUDateFunc {
 		return target;
 	}
 
-	static string_t Operation(icu::Calendar *calendar, timestamp_tz_ns_t input, const char *tz_name,
-	                          StrfTimeFormat &format, Vector &result) {
+	static string_t Operation(Calendar *calendar, timestamp_tz_ns_t input, const char *tz_name, StrfTimeFormat &format,
+	                          Vector &result) {
 		// Get the parts in the given time zone
 		uint64_t nanos = SetTimeNS(calendar, input);
 
 		int32_t data[8];
-		data[0] = ExtractField(calendar, UCAL_EXTENDED_YEAR); // strftime doesn't understand eras.
-		data[1] = ExtractField(calendar, UCAL_MONTH) + 1;
-		data[2] = ExtractField(calendar, UCAL_DATE);
-		data[3] = ExtractField(calendar, UCAL_HOUR_OF_DAY);
-		data[4] = ExtractField(calendar, UCAL_MINUTE);
-		data[5] = ExtractField(calendar, UCAL_SECOND);
+		data[0] = ExtractField(calendar, CAL_EXTENDED_YEAR); // strftime doesn't understand eras.
+		data[1] = ExtractField(calendar, CAL_MONTH) + 1;
+		data[2] = ExtractField(calendar, CAL_DATE);
+		data[3] = ExtractField(calendar, CAL_HOUR_OF_DAY);
+		data[4] = ExtractField(calendar, CAL_MINUTE);
+		data[5] = ExtractField(calendar, CAL_SECOND);
 		data[6] =
-		    UnsafeNumericCast<int32_t>(ExtractField(calendar, UCAL_MILLISECOND) * Interval::NANOS_PER_MSEC + nanos);
+		    UnsafeNumericCast<int32_t>(ExtractField(calendar, CAL_MILLISECOND) * Interval::NANOS_PER_MSEC + nanos);
 
-		data[7] = ExtractField(calendar, UCAL_ZONE_OFFSET) + ExtractField(calendar, UCAL_DST_OFFSET);
+		data[7] = ExtractField(calendar, CAL_ZONE_OFFSET) + ExtractField(calendar, CAL_DST_OFFSET);
 		data[7] /= Interval::MSECS_PER_SEC;
 
 		const auto date = Date::FromDate(data[0], data[1], data[2]);
@@ -581,7 +611,7 @@ struct ICUStrftime : public ICUDateFunc {
 
 		auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 		auto &info = func_expr.BindInfo()->Cast<BindData>();
-		CalendarPtr calendar(info.calendar->clone());
+		CalendarPtr calendar(info.calendar->Copy());
 		const auto tz_name = info.tz_setting.c_str();
 
 		if (fmt_arg.GetVectorType() == VectorType::CONSTANT_VECTOR) {
@@ -616,15 +646,24 @@ struct ICUStrftime : public ICUDateFunc {
 
 	static void AddBinaryTimestampFunction(const Identifier &name, ExtensionLoader &loader) {
 		ScalarFunctionSet set {name};
-		set.AddFunction(ScalarFunction({{"data", LogicalType::TIMESTAMP_TZ}, {"format", LogicalType::VARCHAR}},
-		                               LogicalType::VARCHAR, ICUStrftimeFunction<timestamp_tz_t>, Bind));
-		set.AddFunction(ScalarFunction({{"data", LogicalType::TIMESTAMP_TZ_NS}, {"format", LogicalType::VARCHAR}},
-		                               LogicalType::VARCHAR, ICUStrftimeFunction<timestamp_tz_ns_t>, Bind));
+		ScalarFunction tstz_fun({}, LogicalType::VARCHAR, ICUStrftimeFunction<timestamp_tz_t>, Bind);
+		tstz_fun.GetSignature()
+		    .AddParameter("data", LogicalType::TIMESTAMP_TZ)
+		    .AddParameter("format", LogicalType::VARCHAR);
+		set.AddFunction(tstz_fun);
+		ScalarFunction tstz_ns_fun({}, LogicalType::VARCHAR, ICUStrftimeFunction<timestamp_tz_ns_t>, Bind);
+		tstz_ns_fun.GetSignature()
+		    .AddParameter("data", LogicalType::TIMESTAMP_TZ_NS)
+		    .AddParameter("format", LogicalType::VARCHAR);
+		set.AddFunction(tstz_ns_fun);
+		// throws for unsupported format specifiers
+		set.SetFallible();
+		set.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 		loader.RegisterFunction(set);
 	}
 
 	template <typename T>
-	static string_t CastOperation(icu::Calendar *calendar, T input, Vector &result) {
+	static string_t CastOperation(Calendar *calendar, T input, Vector &result) {
 		// Infinity is always formatted the same way
 		if (!input.IsFinite()) {
 			return StringVector::AddString(result, Date::ToInfinity(input));
@@ -640,12 +679,12 @@ struct ICUStrftime : public ICUDateFunc {
 		char micro_buffer[9];
 		const auto time_len = TimeToStringCast::MicrosLength(ts_data.microsecond, micro_buffer, ts_data.nanosecond);
 
-		auto offset = ExtractField(calendar, UCAL_ZONE_OFFSET) + ExtractField(calendar, UCAL_DST_OFFSET);
+		auto offset = ExtractField(calendar, CAL_ZONE_OFFSET) + ExtractField(calendar, CAL_DST_OFFSET);
 		offset /= Interval::MSECS_PER_SEC;
-		offset /= Interval::SECS_PER_MINUTE;
-		int hour_offset = offset / 60;
-		int minute_offset = offset % 60;
-		auto offset_str = Time::ToUTCOffset(hour_offset, minute_offset);
+		int hour_offset = offset / Interval::SECS_PER_HOUR;
+		int minute_offset = (offset % Interval::SECS_PER_HOUR) / Interval::SECS_PER_MINUTE;
+		int second_offset = offset % Interval::SECS_PER_MINUTE;
+		auto offset_str = Time::ToUTCOffset(hour_offset, minute_offset, second_offset);
 		const auto offset_len = offset_str.size();
 
 		const auto len = date_len + 1 + time_len + offset_len;
@@ -671,7 +710,7 @@ struct ICUStrftime : public ICUDateFunc {
 	static bool CastToVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
-		CalendarPtr calendar(info.calendar->clone());
+		CalendarPtr calendar(info.calendar->Copy());
 
 		UnaryExecutor::Execute<T, string_t>(source, result, count,
 		                                    [&](T input) { return CastOperation<T>(calendar.get(), input, result); });
@@ -683,7 +722,7 @@ struct ICUStrftime : public ICUDateFunc {
 			throw InternalException("Missing context for TIMESTAMPTZ to VARCHAR cast.");
 		}
 
-		auto cast_data = make_uniq<CastData>(make_uniq<BindData>(*input.context));
+		auto cast_data = BindCastData(input);
 
 		switch (source.id()) {
 		case LogicalTypeId::TIMESTAMP_TZ:

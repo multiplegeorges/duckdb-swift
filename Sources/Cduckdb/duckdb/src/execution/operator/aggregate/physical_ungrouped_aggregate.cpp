@@ -21,6 +21,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
 
+#include "duckdb/common/atomic.hpp"
+
 #include <functional>
 
 namespace duckdb {
@@ -48,9 +50,10 @@ UngroupedAggregateState::UngroupedAggregateState(const vector<unique_ptr<Express
 		auto &aggregate = aggregate_expressions[i];
 		D_ASSERT(aggregate->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE);
 		auto &aggr = aggregate->Cast<BoundAggregateExpression>();
-		auto state =
-		    make_unsafe_uniq_array_uninitialized<data_t>(aggr.Function().GetStateSizeCallback()(aggr.Function()));
-		aggr.Function().GetStateInitCallback()(aggr.Function(), state.get());
+		AggregateStateInput state_input(aggr.Function(), aggr.BindInfo().get());
+		auto state = make_unsafe_uniq_array_uninitialized<data_t>(aggr.Function().GetStateSizeCallback()(state_input));
+		data_ptr_t state_ptr = state.get();
+		aggr.Function().GetStateInitCallback()(state_input, &state_ptr, 1);
 		aggregate_data.push_back(std::move(state));
 		bind_data.push_back(aggr.BindInfo() ? aggr.BindInfo()->Copy() : nullptr);
 		functions.push_back(aggr.Function());
@@ -68,8 +71,10 @@ UngroupedAggregateState::UngroupedAggregateState(const UngroupedAggregateState &
 	counts = make_uniq_array<idx_t>(functions.size());
 	for (idx_t i = 0; i < functions.size(); i++) {
 		auto &func = functions[i];
-		auto state = make_unsafe_uniq_array_uninitialized<data_t>(func.GetStateSizeCallback()(func));
-		func.GetStateInitCallback()(func, state.get());
+		AggregateStateInput state_input(func, global_state.bind_data[i].get());
+		auto state = make_unsafe_uniq_array_uninitialized<data_t>(func.GetStateSizeCallback()(state_input));
+		data_ptr_t state_ptr = state.get();
+		func.GetStateInitCallback()(state_input, &state_ptr, 1);
 		aggregate_data.push_back(std::move(state));
 		bind_data.push_back(global_state.bind_data[i] ? global_state.bind_data[i]->Copy() : nullptr);
 		counts[i] = 0;
@@ -655,6 +660,20 @@ SinkFinalizeType PhysicalUngroupedAggregate::Finalize(Pipeline &pipeline, Event 
 //===--------------------------------------------------------------------===//
 // Source
 //===--------------------------------------------------------------------===//
+class UngroupedAggregateGlobalSourceState : public GlobalSourceState {
+public:
+	atomic<bool> finished {false};
+};
+
+unique_ptr<GlobalSourceState> PhysicalUngroupedAggregate::GetGlobalSourceState(ClientContext &context) const {
+	return make_uniq<UngroupedAggregateGlobalSourceState>();
+}
+
+ProgressData PhysicalUngroupedAggregate::GetProgress(ClientContext &context, GlobalSourceState &gstate) const {
+	auto &state = gstate.Cast<UngroupedAggregateGlobalSourceState>();
+	return ProgressData {state.finished ? 1.0 : 0.0, 1.0, false};
+}
+
 void VerifyNullHandling(DataChunk &chunk, UngroupedAggregateState &state,
                         const vector<unique_ptr<Expression>> &aggregates) {
 	if (DBConfigOptions::global_verification_mode != DebugVerificationMode::VERIFY_FUNCTIONS) {
@@ -669,7 +688,7 @@ void VerifyNullHandling(DataChunk &chunk, UngroupedAggregateState &state,
 			chunk.data[aggr_idx].ToUnifiedFormat(vdata);
 			if (vdata.validity.RowIsValid(vdata.sel->get_index(0))) {
 				throw InternalException(
-				    "VerifyNullHandling failed for aggregate function \"%s\": no rows were aggregated but the result "
+				    "VerifyNullHandling failed for aggregate function %s: no rows were aggregated but the result "
 				    "is not NULL - aggregates with default NULL handling should return NULL when no rows are "
 				    "aggregated",
 				    aggr.Function().GetName());
@@ -697,6 +716,7 @@ SourceResultType PhysicalUngroupedAggregate::GetDataInternal(ExecutionContext &c
 	// initialize the result chunk with the aggregate values
 	gstate.state.Finalize(chunk);
 	VerifyNullHandling(chunk, gstate.state.state, aggregates);
+	input.global_state.Cast<UngroupedAggregateGlobalSourceState>().finished = true;
 
 	return SourceResultType::FINISHED;
 }

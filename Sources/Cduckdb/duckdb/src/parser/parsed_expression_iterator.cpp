@@ -10,6 +10,8 @@
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/copy_query_node.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/tableref/list.hpp"
 
@@ -111,9 +113,15 @@ void ParsedExpressionIterator::EnumerateTableRefChildren(
 		expr_callback(tf_ref.function);
 		break;
 	}
+	case TableReferenceType::SHOW_REF: {
+		auto &show_ref = ref.Cast<ShowRef>();
+		if (show_ref.query) {
+			EnumerateQueryNodeChildren(*show_ref.query, expr_callback, ref_callback);
+		}
+		break;
+	}
 	case TableReferenceType::BASE_TABLE:
 	case TableReferenceType::EMPTY_FROM:
-	case TableReferenceType::SHOW_REF:
 	case TableReferenceType::COLUMN_DATA:
 	case TableReferenceType::DELIM_GET:
 		// these TableRefs do not need to be unfolded
@@ -154,7 +162,9 @@ void ParsedExpressionIterator::EnumerateQueryNodeChildren(
 			expr_callback(sel_node.qualify);
 		}
 
-		EnumerateTableRefChildren(*sel_node.from_table.get(), expr_callback, ref_callback);
+		if (sel_node.from_table) {
+			EnumerateTableRefChildren(*sel_node.from_table, expr_callback, ref_callback);
+		}
 		break;
 	}
 	case QueryNodeType::SET_OPERATION_NODE: {
@@ -256,6 +266,22 @@ void ParsedExpressionIterator::EnumerateQueryNodeChildren(
 		}
 		for (auto &expr : merge_node.returning_list) {
 			expr_callback(expr);
+		}
+		break;
+	}
+	case QueryNodeType::COPY_QUERY_NODE: {
+		auto &copy_node = node.Cast<CopyQueryNode>();
+		auto &copy_info = *copy_node.info;
+		if (copy_info.select_statement) {
+			EnumerateQueryNodeChildren(*copy_info.select_statement, expr_callback, ref_callback);
+		}
+		if (copy_info.file_path_expression) {
+			expr_callback(copy_info.file_path_expression);
+		}
+		for (auto &option : copy_info.parsed_options) {
+			if (option.second) {
+				expr_callback(option.second);
+			}
 		}
 		break;
 	}

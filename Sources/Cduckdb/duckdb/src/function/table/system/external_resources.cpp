@@ -1,64 +1,166 @@
 #include "duckdb/function/table/system_functions.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/main/external_resource_type_registry.hpp"
 #include "duckdb/main/external_resources_manager.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 
 namespace duckdb {
 
 //===--------------------------------------------------------------------===//
-// duckdb_external_resources()
+// duckdb_external_resources(discover := false, type := NULL)
 //
-// Lists the external resources locally registered in this instance's ExternalResourcesManager
-// (managed = true).
+// Lists the external resources this instance knows about. By default that is the local registry: the
+// resources registered in this instance (managed = true). `type` restricts the listing to one type.
+//
+// `discover := true` also lists what exists externally. The call is then rewritten (bind_replace) into
+// plain SQL: the registry UNION ALL one `SELECT ... FROM <list callback>()` per type with a list callback,
+// each tagged with its type name and anti-joined against the registry, so a resource registered here is
+// shown once, as managed. A list callback returns one row per resource: handle (MAP), name, reference and
+// state. The name is the provider's own name for the resource (unique within the type), so a discovered
+// row can be referred to by it; a registered row shows its local name instead. A `type` restriction leaves out the
+// other types' branches up front, and a `WHERE type = ...` on the result is pushed into the branches by the optimizer,
+// where it folds to a constant and drops the branch - so only the callbacks of the types asked for run.
 //===--------------------------------------------------------------------===//
 
-struct ExternalResourceRow {
-	string name;
+struct ExternalResourcesParameters {
+	bool discover = false;
+	//! The type to list; empty lists every type.
 	string type;
-	Value handle;
-	string uri;
-	string attached_db_type;
-	bool managed;
+};
+
+static ExternalResourcesParameters ReadParameters(TableFunctionBindInput &input) {
+	ExternalResourcesParameters result;
+	for (auto &np : input.named_parameters) {
+		if (np.second.IsNull()) {
+			continue;
+		}
+		auto key = StringUtil::Lower(np.first.GetIdentifierName());
+		if (key == "discover") {
+			result.discover = BooleanValue::Get(np.second);
+		} else if (key == "type") {
+			result.type = StringValue::Get(np.second);
+		}
+	}
+	return result;
+}
+
+static bool MatchesType(const string &type, const string &type_name) {
+	return type.empty() || type == type_name;
+}
+
+//! The registry scan restricted to `type`, as SQL.
+static string RegistryScan(const string &type) {
+	if (type.empty()) {
+		return "duckdb_external_resources()";
+	}
+	return "duckdb_external_resources(type := " + Value(type).ToSQLString() + ")";
+}
+
+static bool RegistryHasType(ClientContext &context, const string &type) {
+	for (auto &instance : ExternalResourcesManager::Get(context).List()) {
+		if (instance.type == type) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static unique_ptr<TableRef> ExternalResourcesBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+	auto params = ReadParameters(input);
+	if (!params.discover) {
+		return nullptr; // the registry scan below
+	}
+	vector<string> branches;
+	branches.push_back("SELECT name, type, managed, NULL::VARCHAR AS state, NULL::VARCHAR AS reference, uri, "
+	                   "attached_db_type, handle FROM " +
+	                   RegistryScan(params.type));
+	bool matched = false;
+	for (auto &type : ExternalResourceTypeRegistry::Get(context).List()) {
+		if (!MatchesType(params.type, type.name)) {
+			continue;
+		}
+		matched = true;
+		if (type.list_function.empty()) {
+			continue; // a type without a list callback has nothing to discover
+		}
+		// Resolved here, in the caller's search path, so the generated SQL does not depend on it.
+		auto callback = QualifyTableCallback(context, type.list_function);
+		if (callback.empty()) {
+			throw InvalidInputException(
+			    "external resource discovery for type \"%s\": the list callback \"%s\" does not exist", type.name,
+			    type.list_function);
+		}
+		// The callback returns handle (MAP), name, reference and state; the rows registered here are left out by
+		// handle. The callback's rows are aliased with its name, so a binder error about a missing column names it.
+		auto type_literal = Value(type.name).ToSQLString();
+		auto alias = KeywordHelper::WriteQuotedAndEscaped(type.list_function, '"');
+		branches.push_back(StringUtil::Format(
+		    "SELECT %s.name::VARCHAR AS name, %s AS type, false AS managed, %s.state::VARCHAR AS state, "
+		    "%s.reference::VARCHAR AS reference, NULL::VARCHAR AS uri, NULL::VARCHAR AS attached_db_type, "
+		    "%s.handle::MAP(VARCHAR, VARCHAR) AS handle FROM %s(MAP {}::MAP(VARCHAR, VARCHAR)) AS %s "
+		    "ANTI JOIN %s AS registry ON %s.handle = registry.handle",
+		    alias, type_literal, alias, alias, alias, callback, alias, RegistryScan(type.name), alias));
+	}
+	// A type nothing provides but the registry knows (its extension is not loaded, or it was registered as an
+	// opaque type) has nothing to discover, like a type without a list callback. A type neither knows is most
+	// likely a typo, or a missing extension.
+	if (!matched && !params.type.empty() && !RegistryHasType(context, params.type)) {
+		throw InvalidInputException("duckdb_external_resources: unknown resource type \"%s\"", params.type);
+	}
+	Parser parser(context);
+	parser.ParseQuery(StringUtil::Join(branches, " UNION ALL "));
+	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+	return make_uniq<SubqueryRef>(std::move(select));
+}
+
+struct ExternalResourcesBindData : public TableFunctionData {
+	string type;
 };
 
 struct ExternalResourcesGlobalState : public GlobalTableFunctionState {
-	ExternalResourcesGlobalState() : offset(0) {
-	}
-	vector<ExternalResourceRow> rows;
-	idx_t offset;
+	vector<ExternalResource> rows;
+	idx_t offset = 0;
 };
 
 static unique_ptr<FunctionData> ExternalResourcesBind(ClientContext &context, TableFunctionBindInput &input,
-                                                      vector<LogicalType> &return_types, vector<string> &names) {
+                                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto result = make_uniq<ExternalResourcesBindData>();
+	result->type = ReadParameters(input).type;
+
 	names.emplace_back("name");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("type");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("managed");
 	return_types.emplace_back(LogicalType::BOOLEAN);
+	names.emplace_back("state");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("reference");
+	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("uri");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("attached_db_type");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("handle");
 	return_types.emplace_back(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
-	return nullptr;
+	return std::move(result);
 }
 
 static unique_ptr<GlobalTableFunctionState> ExternalResourcesInit(ClientContext &context,
                                                                   TableFunctionInitInput &input) {
+	auto &bind_data = input.bind_data->Cast<ExternalResourcesBindData>();
 	auto result = make_uniq<ExternalResourcesGlobalState>();
-	// Locally registered resources — always shown (managed = true).
 	for (auto &instance : ExternalResourcesManager::Get(context).List()) {
-		ExternalResourceRow row;
-		row.name = instance.name;
-		row.type = instance.type;
-		row.handle = instance.handle;
-		row.uri = instance.uri;
-		row.attached_db_type = instance.attached_db_type;
-		row.managed = true;
-		result->rows.push_back(std::move(row));
+		if (MatchesType(bind_data.type, instance.type)) {
+			result->rows.push_back(std::move(instance));
+		}
 	}
 	return std::move(result);
 }
@@ -70,22 +172,30 @@ static Value NullableString(const string &s) {
 static void ExternalResourcesFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<ExternalResourcesGlobalState>();
 	auto empty_handle = Value(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	auto null_string = Value(LogicalType::VARCHAR);
 	idx_t count = 0;
 	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
 		auto &r = state.rows[state.offset++];
-		output.data[0].Append(NullableString(r.name));
+		output.data[0].Append(Value(r.name));
 		output.data[1].Append(Value(r.type));
-		output.data[2].Append(Value::BOOLEAN(r.managed));
-		output.data[3].Append(NullableString(r.uri));
-		output.data[4].Append(NullableString(r.attached_db_type));
-		output.data[5].Append(r.handle.IsNull() ? empty_handle : r.handle);
+		output.data[2].Append(Value::BOOLEAN(true));
+		output.data[3].Append(null_string);
+		output.data[4].Append(null_string);
+		output.data[5].Append(NullableString(r.uri));
+		output.data[6].Append(NullableString(r.attached_db_type));
+		output.data[7].Append(r.handle.IsNull() ? empty_handle : r.handle);
 		count++;
 	}
 }
 
 void DuckDBExternalResourcesFun::RegisterFunction(BuiltinFunctions &set) {
-	set.AddFunction(TableFunction("duckdb_external_resources", {}, ExternalResourcesFunction, ExternalResourcesBind,
-	                              ExternalResourcesInit));
+	TableFunction fn("duckdb_external_resources", {}, ExternalResourcesFunction, ExternalResourcesBind,
+	                 ExternalResourcesInit);
+	fn.bind_replace = ExternalResourcesBindReplace;
+	fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+		options.Add("discover", LogicalType::BOOLEAN).Add("type", LogicalType::VARCHAR);
+	});
+	set.AddFunction(fn);
 }
 
 //===--------------------------------------------------------------------===//
@@ -105,11 +215,15 @@ struct RegisterExternalResourceState : public GlobalTableFunctionState {
 };
 
 static unique_ptr<FunctionData> RegisterExternalResourceBind(ClientContext &context, TableFunctionBindInput &input,
-                                                             vector<LogicalType> &return_types, vector<string> &names) {
+                                                             vector<LogicalType> &return_types,
+                                                             vector<Identifier> &names) {
 	auto result = make_uniq<RegisterExternalResourceBindData>();
 	auto &resource = result->resource;
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
 		throw InvalidInputException("register_external_resource: the type and name must not be NULL");
+	}
+	if (input.inputs[2].IsNull()) {
+		throw InvalidInputException("register_external_resource: the handle must not be NULL");
 	}
 	resource.type = StringValue::Get(input.inputs[0]);
 	resource.name = StringValue::Get(input.inputs[1]);
@@ -157,13 +271,17 @@ static void RegisterExternalResourceFunction(ClientContext &context, TableFuncti
 }
 
 void RegisterExternalResourceFun::RegisterFunction(BuiltinFunctions &set) {
-	TableFunction fn(
-	    "register_external_resource",
-	    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
-	    RegisterExternalResourceFunction, RegisterExternalResourceBind, RegisterExternalResourceInit);
-	fn.named_parameters["uri"] = LogicalType::VARCHAR;
-	fn.named_parameters["attached_db_type"] = LogicalType::VARCHAR;
-	fn.named_parameters["deleter_function"] = LogicalType::VARCHAR;
+	TableFunction fn("register_external_resource",
+	                 FunctionSignature()
+	                     .AddPositionalOnly("type", LogicalType::VARCHAR)
+	                     .AddPositionalOnly("name", LogicalType::VARCHAR)
+	                     .AddPositionalOnly("handle", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)),
+	                 RegisterExternalResourceFunction, RegisterExternalResourceBind, RegisterExternalResourceInit);
+	fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+		options.Add("uri", LogicalType::VARCHAR)
+		    .Add("attached_db_type", LogicalType::VARCHAR)
+		    .Add("deleter_function", LogicalType::VARCHAR);
+	});
 	set.AddFunction(fn);
 }
 
@@ -184,7 +302,7 @@ struct DeregisterExternalResourceState : public GlobalTableFunctionState {
 
 static unique_ptr<FunctionData> DeregisterExternalResourceBind(ClientContext &context, TableFunctionBindInput &input,
                                                                vector<LogicalType> &return_types,
-                                                               vector<string> &names) {
+                                                               vector<Identifier> &names) {
 	auto result = make_uniq<DeregisterExternalResourceBindData>();
 	if (input.inputs[0].IsNull() || StringValue::Get(input.inputs[0]).empty()) {
 		throw InvalidInputException("deregister_external_resource: the name must not be NULL or empty");
@@ -215,9 +333,9 @@ static void DeregisterExternalResourceFunction(ClientContext &context, TableFunc
 }
 
 void DeregisterExternalResourceFun::RegisterFunction(BuiltinFunctions &set) {
-	set.AddFunction(TableFunction("deregister_external_resource", {LogicalType::VARCHAR},
-	                              DeregisterExternalResourceFunction, DeregisterExternalResourceBind,
-	                              DeregisterExternalResourceInit));
+	set.AddFunction(TableFunction(
+	    "deregister_external_resource", FunctionSignature().AddPositionalOnly("name", LogicalType::VARCHAR),
+	    DeregisterExternalResourceFunction, DeregisterExternalResourceBind, DeregisterExternalResourceInit));
 }
 
 } // namespace duckdb

@@ -31,10 +31,15 @@ struct DuckDBTableSampleOperatorData : public GlobalTableFunctionState {
 };
 
 static unique_ptr<FunctionData> DuckDBTableSampleBind(ClientContext &context, TableFunctionBindInput &input,
-                                                      vector<LogicalType> &return_types, vector<string> &names) {
+                                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
 	// look up the table name in the catalog
-	auto qname = QualifiedName::Parse(input.inputs[0].GetValue<string>());
-	Binder::BindSchemaOrCatalog(context, qname);
+	QualifiedName qname;
+	string error;
+	if (!QualifiedName::TryParse(input.inputs[0].GetValue<string>(), qname, error)) {
+		throw ParserException(error);
+	}
+	CatalogEntryRetriever retriever(context);
+	qname = Binder::BindTableName(retriever, qname);
 
 	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, qname);
 	if (entry.type != CatalogType::TABLE_ENTRY) {
@@ -48,9 +53,10 @@ static unique_ptr<FunctionData> DuckDBTableSampleBind(ClientContext &context, Ta
 	for (idx_t i = 0; i < types.size(); i++) {
 		auto logical_index = LogicalIndex(i);
 		auto &col = table_entry.GetColumn(logical_index);
-		names.emplace_back(col.GetName().GetIdentifierName());
+		names.push_back(col.GetName());
 	}
 
+	Binder::RegisterEntryRead(input.binder, context, entry);
 	return make_uniq<DuckDBTableSampleFunctionData>(entry);
 }
 
@@ -87,8 +93,9 @@ static void DuckDBTableSampleFunction(ClientContext &context, TableFunctionInput
 }
 
 void DuckDBTableSample::RegisterFunction(BuiltinFunctions &set) {
-	set.AddFunction(TableFunction("duckdb_table_sample", {LogicalType::VARCHAR}, DuckDBTableSampleFunction,
-	                              DuckDBTableSampleBind, DuckDBTableSampleInit));
+	set.AddFunction(TableFunction("duckdb_table_sample",
+	                              FunctionSignature().AddPositionalOnly("table_name", LogicalType::VARCHAR),
+	                              DuckDBTableSampleFunction, DuckDBTableSampleBind, DuckDBTableSampleInit));
 }
 
 } // namespace duckdb

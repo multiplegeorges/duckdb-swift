@@ -24,6 +24,7 @@ class Catalog;
 class CatalogSet;
 struct CatalogTransaction;
 class DatabaseInstance;
+class FileSystem;
 struct SecretMatch;
 struct SecretEntry;
 class SecretManager;
@@ -37,8 +38,10 @@ public:
 	    : storage_name(name), tie_break_offset(tie_break_offset), persistent(false) {};
 	virtual ~SecretStorage() = default;
 
-	//! Default storage backend offsets
+	//! Default storage backend offsets. Lower offsets win tie-breaks (equal path-match score), so the connection-scoped
+	//! storage is preferred over the global ones when a connection secret and a global secret match equally well.
 	static const int64_t TRANSACTION_STORAGE_OFFSET = 0;
+	static const int64_t CONNECTION_STORAGE_OFFSET = 5;
 	static const int64_t TEMPORARY_STORAGE_OFFSET = 10;
 	static const int64_t LOCAL_FILE_STORAGE_OFFSET = 20;
 
@@ -153,6 +156,8 @@ protected:
 	unique_ptr<CatalogSet> secrets;
 	//! DB instance for accessing the system catalog transaction
 	DatabaseInstance &db;
+	//! Serializes stores and drops, WriteSecret and RemoveSecret included, so a secret's file and entry change together
+	mutex store_lock;
 };
 
 class TemporarySecretStorage : public CatalogSetSecretStorage {
@@ -166,10 +171,36 @@ public:
 protected:
 };
 
+//! The file of each persistent secret. The file name alone does not identify the secret: names are escaped in file
+//! names, and files written before that are named after the plain secret name, so one file name can belong to two
+//! different secrets (the escaped `a/b` and the plain `a%2Fb`).
+class PersistentSecretFiles {
+public:
+	//! Registers the file that holds the secret
+	void Set(const Identifier &secret_name, const string &path);
+	//! Unregisters the secret
+	void Remove(const Identifier &secret_name);
+	//! The file that holds the secret, or an empty string if the secret has no file
+	string Get(const Identifier &secret_name);
+	//! Whether the file at the path holds a secret other than the given one
+	bool TryGetOtherSecretAt(const string &path, const Identifier &secret_name, string &other_secret_name);
+
+private:
+	mutex lock;
+	identifier_map_t<string> paths;
+};
+
 class LocalFileSecretStorage : public CatalogSetSecretStorage {
 public:
 	LocalFileSecretStorage(SecretManager &manager, DatabaseInstance &db, const string &name_p,
 	                       const string &secret_path);
+
+public:
+	//! The file name of a persistent secret: path separators, ':', NUL, '%' and a leading '.' in the name are
+	//! percent-encoded
+	static string SecretFileName(const string &secret_name);
+	//! The secret name for a persistent secret file name (reverses SecretFileName)
+	static string SecretNameFromFileName(const string &file_name);
 
 protected:
 	//! Implements the writes to disk
@@ -179,8 +210,36 @@ protected:
 
 	//! Set of persistent secrets that are lazily loaded
 	identifier_set_t persistent_secrets;
+	//! The files of the persistent secrets, shared with the generator that loads them
+	shared_ptr<PersistentSecretFiles> files;
 	//! Path that is searched for secrets;
 	string secret_path;
+};
+
+//! A secret storage whose secrets are scoped to the calling connection. It is registered once on the SecretManager but
+//! presents a per-ClientContext view: every operation reads the connection out of the passed CatalogTransaction and
+//! works only on that connection's secrets, which live in a state object on the connection's RegisteredStateManager.
+//! That gives automatic, crash-robust cleanup (the secrets die with the ClientContext) and full isolation between
+//! connections. A context-less lookup (e.g. a system/background call) simply returns no match, so it never leaks
+//! across connections and never resolves where there is no connection to attribute the request to.
+//! The container keeps the pre-image of every secret the active transaction touched, so a CREATE or DROP inside an
+//! aborted transaction is undone, like in the global storages.
+class ConnectionSecretStorage : public SecretStorage {
+public:
+	explicit ConnectionSecretStorage(const string &name_p) : SecretStorage(name_p, CONNECTION_STORAGE_OFFSET) {
+		// persistent stays false (base default): these secrets are connection-lifetime only.
+	}
+
+public:
+	unique_ptr<SecretEntry> StoreSecret(unique_ptr<const BaseSecret> secret, OnCreateConflict on_conflict,
+	                                    optional_ptr<CatalogTransaction> transaction = nullptr) override;
+	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction> transaction = nullptr) override;
+	void DropSecretByName(const Identifier &name, OnEntryNotFound on_entry_not_found,
+	                      optional_ptr<CatalogTransaction> transaction = nullptr) override;
+	SecretMatch LookupSecret(const string &path, const string &type,
+	                         optional_ptr<CatalogTransaction> transaction = nullptr) override;
+	unique_ptr<SecretEntry> GetSecretByName(const string &name,
+	                                        optional_ptr<CatalogTransaction> transaction = nullptr) override;
 };
 
 } // namespace duckdb

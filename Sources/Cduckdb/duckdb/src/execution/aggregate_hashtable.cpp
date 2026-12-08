@@ -1,4 +1,6 @@
 #include "duckdb/execution/aggregate_hashtable.hpp"
+
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
@@ -36,9 +38,16 @@ GroupedAggregateHashTable::GroupedAggregateHashTable(ClientContext &context, All
 }
 
 GroupedAggregateHashTable::AggregateHTAppendState::AggregateHTAppendState(ArenaAllocator &allocator)
+    : new_groups(STANDARD_VECTOR_SIZE), row_state(allocator) {
+}
+
+AggregateHTProbeState::AggregateHTProbeState()
     : hashes(LogicalType::HASH), ht_offsets(LogicalType::UBIGINT), hash_salts(LogicalType::HASH),
-      new_groups(STANDARD_VECTOR_SIZE), group_compare_vector(STANDARD_VECTOR_SIZE),
-      no_match_vector(STANDARD_VECTOR_SIZE), addresses(LogicalType::POINTER), row_state(allocator) {
+      addresses(LogicalType::POINTER), group_compare_vector(STANDARD_VECTOR_SIZE),
+      no_match_vector(STANDARD_VECTOR_SIZE) {
+}
+
+AggregateHTLookupState::AggregateHTLookupState() : missing_vector(STANDARD_VECTOR_SIZE) {
 }
 
 GroupedAggregateHashTable::GroupedAggregateHashTable(ClientContext &context_p, Allocator &allocator,
@@ -48,8 +57,10 @@ GroupedAggregateHashTable::GroupedAggregateHashTable(ClientContext &context_p, A
                                                      idx_t initial_capacity, idx_t radix_bits,
                                                      TupleDataValidityType group_validity)
     : BaseAggregateHashTable(context_p, allocator, aggregate_objects_p, std::move(payload_types_p)), context(context_p),
-      radix_bits(radix_bits), count(0), capacity(0), sink_count(0), skip_lookups(false), enable_hll(false),
-      aggregate_allocator(make_shared_ptr<ArenaAllocator>(allocator)), state(*aggregate_allocator) {
+      radix_bits(radix_bits), count(0), capacity(0), aggregate_allocator(make_shared_ptr<ArenaAllocator>(allocator)),
+      state(*aggregate_allocator) {
+	state.owner = this;
+	state.initialized = true;
 	clustered_state.all_clustered = AllAggregatesClustered(aggregate_objects_p);
 	clustered_state.n_clustered = CountAggregatesClustered(aggregate_objects_p);
 	if (clustered_state.n_clustered > 1) {
@@ -84,6 +95,7 @@ GroupedAggregateHashTable::GroupedAggregateHashTable(ClientContext &context_p, A
 }
 
 void GroupedAggregateHashTable::InitializePartitionedData() {
+	tuple_size_cache.count.SetInvalid();
 	if (!partitioned_data ||
 	    RadixPartitioning::RadixBitsOfPowerOfTwo(partitioned_data->PartitionCount()) != radix_bits) {
 		D_ASSERT(!partitioned_data || partitioned_data->Count() == 0);
@@ -102,6 +114,7 @@ void GroupedAggregateHashTable::InitializePartitionedData() {
 }
 
 void GroupedAggregateHashTable::InitializeUnpartitionedData() {
+	tuple_size_cache.count.SetInvalid();
 	D_ASSERT(radix_bits >= UNPARTITIONED_RADIX_BITS_THRESHOLD);
 	if (!unpartitioned_data) {
 		unpartitioned_data = make_uniq<RadixPartitionedTupleData>(buffer_manager, layout_ptr, MemoryTag::HASH_TABLE,
@@ -117,6 +130,16 @@ const PartitionedTupleData &GroupedAggregateHashTable::GetPartitionedData() cons
 	return *partitioned_data;
 }
 
+idx_t GroupedAggregateHashTable::GetSizeInBytes() const {
+	const auto materialized_count = GetMaterializedCount();
+	if (!tuple_size_cache.count.IsValid() || tuple_size_cache.count.GetIndex() != materialized_count) {
+		tuple_size_cache.size = partitioned_data->GetAllocatedSizeInBytes() +
+		                        (unpartitioned_data ? unpartitioned_data->GetAllocatedSizeInBytes() : 0);
+		tuple_size_cache.count = materialized_count;
+	}
+	return tuple_size_cache.size + aggregate_allocator->AllocationSize() + hash_map.GetSize();
+}
+
 unique_ptr<PartitionedTupleData> GroupedAggregateHashTable::AcquirePartitionedData() {
 	if (radix_bits >= UNPARTITIONED_RADIX_BITS_THRESHOLD) {
 		// Flush/unpin unpartitioned data and append to partitioned data
@@ -124,6 +147,8 @@ unique_ptr<PartitionedTupleData> GroupedAggregateHashTable::AcquirePartitionedDa
 			unpartitioned_data->FlushAppendState(state.unpartitioned_append_state);
 			unpartitioned_data->Unpin();
 			unpartitioned_data->Repartition(context, *partitioned_data);
+			// Release scratch metadata along with the rows transferred to partitioned_data.
+			unpartitioned_data.reset();
 		}
 		InitializeUnpartitionedData();
 	}
@@ -152,6 +177,7 @@ void GroupedAggregateHashTable::Abandon() {
 	// Start over
 	ClearPointerTable();
 	count = 0;
+	adaptivity.BeginCycle();
 
 	// Resetting the id ensures the dict state is reset properly when needed
 	state.dict_state.dictionary_id = string();
@@ -168,7 +194,12 @@ shared_ptr<ArenaAllocator> GroupedAggregateHashTable::GetAggregateAllocator() {
 }
 
 GroupedAggregateHashTable::~GroupedAggregateHashTable() {
-	Destroy();
+	// destroying the states pins their blocks, which can fail when the table is torn down after an out-of-memory
+	// error - a destructor cannot throw, so the states leak in that case
+	try {
+		Destroy();
+	} catch (...) { // NOLINT
+	}
 }
 
 void GroupedAggregateHashTable::Destroy() {
@@ -189,16 +220,27 @@ void GroupedAggregateHashTable::DestroyAggregateData(PartitionedTupleData &data,
                                                      PartitionedTupleDataAppendState &append_state) {
 	// Call the destructor for each of the aggregates
 	data.FlushAppendState(append_state);
+	ErrorData first_error;
 	for (auto &data_collection : data.GetPartitions()) {
 		if (data_collection->Count() == 0) {
 			continue;
 		}
-		TupleDataChunkIterator iterator(*data_collection, TupleDataPinProperties::DESTROY_AFTER_DONE, false);
-		auto &row_locations = iterator.GetChunkState().row_locations;
-		do {
-			RowOperations::DestroyStates(state.row_state, *layout_ptr, row_locations);
-		} while (iterator.Next());
+		try {
+			TupleDataChunkIterator iterator(*data_collection, TupleDataPinProperties::DESTROY_AFTER_DONE, false);
+			auto &row_locations = iterator.GetChunkState().row_locations;
+			do {
+				RowOperations::DestroyStates(state.row_state, *layout_ptr, row_locations);
+			} while (iterator.Next());
+		} catch (std::exception &ex) {
+			// keep releasing the other partitions, freeing their memory may let their states be destroyed
+			if (!first_error.HasError()) {
+				first_error = ErrorData(ex);
+			}
+		}
 		data_collection->Reset();
+	}
+	if (first_error.HasError()) {
+		first_error.Throw();
 	}
 }
 
@@ -241,7 +283,7 @@ idx_t GroupedAggregateHashTable::ApplyBitMask(hash_t hash) const {
 
 void GroupedAggregateHashTable::Verify() {
 #ifdef DEBUG
-	if (skip_lookups) {
+	if (adaptivity.LookupsSkipped()) {
 		return;
 	}
 	idx_t total_count = 0;
@@ -270,10 +312,6 @@ idx_t GroupedAggregateHashTable::GetRadixBits() const {
 	return radix_bits;
 }
 
-idx_t GroupedAggregateHashTable::GetSinkCount() const {
-	return sink_count;
-}
-
 idx_t GroupedAggregateHashTable::GetMaterializedCount() const {
 	auto result = partitioned_data->Count();
 	if (unpartitioned_data) {
@@ -283,20 +321,17 @@ idx_t GroupedAggregateHashTable::GetMaterializedCount() const {
 }
 
 void GroupedAggregateHashTable::SkipLookups() {
-	skip_lookups = true;
+	adaptivity.SkipLookups();
+}
+
+void GroupedAggregateHashTable::ResumeLookups() {
+	D_ASSERT(Count() == 0);
+	adaptivity.ResumeLookups();
 }
 
 void GroupedAggregateHashTable::EnableHLL(bool enable) {
-	enable_hll = enable;
-}
-
-bool GroupedAggregateHashTable::HLLEnabled() const {
-	return enable_hll;
-}
-
-idx_t GroupedAggregateHashTable::GetHLLUpperBound() const {
-	D_ASSERT(enable_hll);
-	return LossyNumericCast<idx_t>((1 + HyperLogLog::GetErrorRate()) * static_cast<double>(hll.Count()));
+	D_ASSERT(!enable || adaptivity.HLLEnabled() || GetMaterializedCount() == 0);
+	adaptivity.EnableHLL(enable);
 }
 
 void GroupedAggregateHashTable::Resize(idx_t size) {
@@ -305,9 +340,13 @@ void GroupedAggregateHashTable::Resize(idx_t size) {
 		throw InternalException("Cannot downsize a non-empty hash table!");
 	}
 	D_ASSERT(Count() == 0 || Count() == GetMaterializedCount());
+	if (Count() == 0 && size == capacity && hash_map.GetSize() == size * sizeof(ht_entry_t)) {
+		return;
+	}
 
+	auto new_hash_map = buffer_manager.GetBufferAllocator().TryAllocateHuge(size * sizeof(ht_entry_t));
 	capacity = size;
-	hash_map = buffer_manager.GetBufferAllocator().Allocate(capacity * sizeof(ht_entry_t));
+	hash_map = std::move(new_hash_map);
 	entries = reinterpret_cast<ht_entry_t *>(hash_map.get());
 	ClearPointerTable();
 	bitmask = capacity - 1;
@@ -370,6 +409,58 @@ idx_t GroupedAggregateHashTable::AddChunk(DataChunk &groups, DataChunk &payload,
 		}
 	}
 	return AddChunk(groups, payload, aggregate_filter);
+}
+
+idx_t GroupedAggregateHashTable::AddChunk(DataChunk &groups, DataChunk &payload, AggregateType filter,
+                                          const before_update_callback_t &before_update) {
+	unsafe_vector<idx_t> aggregate_filter;
+	auto &aggregates = layout_ptr->GetAggregates();
+	for (idx_t i = 0; i < aggregates.size(); i++) {
+		if (aggregates[i].aggr_type == filter) {
+			aggregate_filter.push_back(i);
+		}
+	}
+	if (groups.size() == 0) {
+		return 0;
+	}
+
+	adaptivity.AddInput(groups.size());
+	groups.Hash(state.hashes);
+	const auto new_group_count = FindOrCreateGroups(groups, state.hashes, state.addresses, state.new_groups);
+	before_update(state.addresses, state.new_groups, new_group_count);
+	VectorOperations::AddInPlace(state.addresses, NumericCast<int64_t>(layout_ptr->GetAggrOffset()));
+	UpdateAggregates(payload, aggregate_filter, groups.size());
+	return new_group_count;
+}
+
+idx_t GroupedAggregateHashTable::AddChunkAndGetNewGroups(DataChunk &groups, DataChunk &payload, AggregateType filter,
+                                                         Vector &new_group_addresses, SelectionVector &new_groups_out) {
+	unsafe_vector<idx_t> aggregate_filter;
+	auto &aggregates = layout_ptr->GetAggregates();
+	for (idx_t i = 0; i < aggregates.size(); i++) {
+		if (aggregates[i].aggr_type == filter) {
+			aggregate_filter.push_back(i);
+		}
+	}
+	if (groups.size() == 0) {
+		return 0;
+	}
+
+	adaptivity.AddInput(groups.size());
+	groups.Hash(state.hashes);
+	const auto new_group_count = FindOrCreateGroups(groups, state.hashes, state.addresses, state.new_groups);
+	auto source_addresses = FlatVector::GetData<data_ptr_t>(state.addresses);
+	auto target_addresses = FlatVector::GetDataMutable<data_ptr_t>(new_group_addresses);
+	for (idx_t new_group_idx = 0; new_group_idx < new_group_count; new_group_idx++) {
+		const auto input_idx = state.new_groups.get_index_unsafe(new_group_idx);
+		new_groups_out.set_index(new_group_idx, input_idx);
+		target_addresses[new_group_idx] = source_addresses[input_idx];
+	}
+	FlatVector::SetSize(new_group_addresses, new_group_count);
+
+	VectorOperations::AddInPlace(state.addresses, NumericCast<int64_t>(layout_ptr->GetAggrOffset()));
+	UpdateAggregates(payload, aggregate_filter, groups.size());
+	return new_group_count;
 }
 
 GroupedAggregateHashTable::AggregateDictionaryState::AggregateDictionaryState()
@@ -567,7 +658,7 @@ optional_idx GroupedAggregateHashTable::TryAddCompressedGroups(DataChunk &groups
 }
 
 idx_t GroupedAggregateHashTable::AddChunk(DataChunk &groups, DataChunk &payload, const unsafe_vector<idx_t> &filter) {
-	sink_count += groups.size();
+	adaptivity.AddInput(groups.size());
 
 	// check if we can use an optimized path that utilizes compressed vectors
 	auto result = TryAddCompressedGroups(groups, payload, filter);
@@ -582,7 +673,7 @@ idx_t GroupedAggregateHashTable::AddChunk(DataChunk &groups, DataChunk &payload,
 
 bool GroupedAggregateHashTable::UpdateAggregatesClustered(DataChunk &payload, const unsafe_vector<idx_t> &filter,
                                                           idx_t count, bool ht_offsets_valid) {
-	if (skip_lookups) {
+	if (adaptivity.LookupsSkipped()) {
 		return false;
 	}
 	if (sizeof(uintptr_t) < sizeof(uint64_t)) {
@@ -702,7 +793,7 @@ void GroupedAggregateHashTable::FetchAggregates(DataChunk &groups, DataChunk &re
 	RowOperations::FinalizeStates(state.row_state, *layout_ptr, state.addresses, result, 0);
 }
 
-template <bool HAS_SEL>
+template <bool HAS_SEL, bool CREATE_MISSING>
 static void GroupedAggregateHashTableInnerLoop(ht_entry_t *const entries, const idx_t capacity, const hash_t bitmask,
                                                const hash_t *const hash_salts, uint64_t *const ht_offsets,
                                                const SelectionVector *const sel_vector, const idx_t remaining_entries,
@@ -717,8 +808,10 @@ static void GroupedAggregateHashTableInnerLoop(ht_entry_t *const entries, const 
 		idx_t inner_iteration_count;
 		for (inner_iteration_count = 0; inner_iteration_count < capacity; inner_iteration_count++) {
 			auto &entry = entries[ht_offset];
-			if (!entry.IsOccupied()) { // Unoccupied: claim it
-				entry.SetSalt(salt);
+			if (!entry.IsOccupied()) {
+				if (CREATE_MISSING) {
+					entry.SetSalt(salt);
+				}
 				empty_vector.set_index(empty_count++, index);
 				break;
 			}
@@ -739,6 +832,7 @@ static void GroupedAggregateHashTableInnerLoop(ht_entry_t *const entries, const 
 
 idx_t GroupedAggregateHashTable::FindOrCreateGroupsInternal(DataChunk &groups, Vector &group_hashes_v,
                                                             Vector &addresses_v, SelectionVector &new_groups_out) {
+	D_ASSERT(state.initialized && state.owner.get() == this);
 	D_ASSERT(groups.ColumnCount() + 1 == layout_ptr->ColumnCount());
 	D_ASSERT(group_hashes_v.GetType() == LogicalType::HASH);
 	D_ASSERT(state.ht_offsets.GetVectorType() == VectorType::FLAT_VECTOR);
@@ -770,16 +864,15 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroupsInternal(DataChunk &groups, V
 	// convert all vectors to unified format
 	TupleDataCollection::ToUnifiedFormat(state.partitioned_append_state.chunk_state, state.group_chunk);
 
-	if (enable_hll) {
-		hll.Update(group_hashes_v);
-	}
-
 	const auto hashes = group_hashes_v.Values<hash_t>();
 
 	addresses_v.Flatten();
 	const auto addresses = FlatVector::GetDataMutable<data_ptr_t>(addresses_v);
 
-	if (skip_lookups) {
+	if (adaptivity.LookupsSkipped()) {
+		if (adaptivity.HLLEnabled()) {
+			adaptivity.ObserveHashes(group_hashes_v);
+		}
 		// Just appending now
 		partitioned_data->AppendUnified(state.partitioned_append_state, state.group_chunk,
 		                                *FlatVector::IncrementalSelectionVector(), chunk_size);
@@ -830,13 +923,13 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroupsInternal(DataChunk &groups, V
 		// so it's just the same selection vector, but offset by the current "new_group_count".
 		empty_vector.Initialize(new_groups_out.data() + new_group_count, new_groups_out.Capacity() - new_group_count);
 		if (sel_vector->IsSet()) {
-			GroupedAggregateHashTableInnerLoop<true>(entries, capacity, bitmask, hash_salts, ht_offsets, sel_vector,
-			                                         remaining_entries, empty_vector, state.group_compare_vector,
-			                                         new_entry_count, need_compare_count);
+			GroupedAggregateHashTableInnerLoop<true, true>(
+			    entries, capacity, bitmask, hash_salts, ht_offsets, sel_vector, remaining_entries, empty_vector,
+			    state.group_compare_vector, new_entry_count, need_compare_count);
 		} else {
-			GroupedAggregateHashTableInnerLoop<false>(entries, capacity, bitmask, hash_salts, ht_offsets, sel_vector,
-			                                          remaining_entries, empty_vector, state.group_compare_vector,
-			                                          new_entry_count, need_compare_count);
+			GroupedAggregateHashTableInnerLoop<false, true>(
+			    entries, capacity, bitmask, hash_salts, ht_offsets, sel_vector, remaining_entries, empty_vector,
+			    state.group_compare_vector, new_entry_count, need_compare_count);
 		}
 		new_group_count += new_entry_count;
 
@@ -907,6 +1000,14 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroupsInternal(DataChunk &groups, V
 		throw InternalException("Maximum outer iteration count reached in GroupedAggregateHashTable");
 	}
 
+	if (adaptivity.HLLEnabled() && new_group_count > 0) {
+		if (new_group_count == chunk_size) {
+			adaptivity.ObserveHashes(group_hashes_v);
+		} else {
+			adaptivity.ObserveHashes(hashes, new_groups_out, new_group_count);
+		}
+	}
+
 	FlatVector::SetSize(addresses_v, chunk_size);
 	count += new_group_count;
 	return new_group_count;
@@ -928,6 +1029,128 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroups(DataChunk &groups, Vector &a
                                                     SelectionVector &new_groups_out) {
 	groups.Hash(state.hashes);
 	return FindOrCreateGroups(groups, state.hashes, addresses_out, new_groups_out);
+}
+
+void GroupedAggregateHashTable::InitializeLookupState(AggregateHTLookupState &lookup_state) const {
+	if (lookup_state.initialized) {
+		if (lookup_state.owner.get() != this) {
+			throw InternalException("Aggregate hash-table lookup state cannot be reused across hash tables");
+		}
+		return;
+	}
+	lookup_state.group_chunk.InitializeEmpty(layout_ptr->GetTypes());
+	TupleDataCollection::InitializeChunkState(lookup_state.chunk_state, layout_ptr->GetTypes());
+	lookup_state.row_matcher.Initialize(true, *layout_ptr, predicates);
+	for (idx_t group_idx = 0; group_idx + 1 < layout_ptr->ColumnCount(); group_idx++) {
+		lookup_state.gather_functions.push_back(
+		    TupleDataCollection::GetGatherFunction(layout_ptr->GetTypes()[group_idx]));
+	}
+	lookup_state.owner = this;
+	lookup_state.initialized = true;
+}
+
+idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLookupState &lookup_state,
+                                              SelectionVector &found_groups_out) const {
+	D_ASSERT(groups.ColumnCount() + 1 == layout_ptr->ColumnCount());
+	const auto chunk_size = groups.size();
+	if (chunk_size == 0) {
+		return 0;
+	}
+	InitializeLookupState(lookup_state);
+
+	groups.Hash(lookup_state.hashes);
+	for (idx_t group_idx = 0; group_idx < groups.ColumnCount(); group_idx++) {
+		lookup_state.group_chunk.data[group_idx].Reference(groups.data[group_idx]);
+	}
+	lookup_state.group_chunk.data[groups.ColumnCount()].Reference(lookup_state.hashes);
+	lookup_state.group_chunk.CheckCardinality(chunk_size);
+	TupleDataCollection::ToUnifiedFormat(lookup_state.chunk_state, lookup_state.group_chunk);
+
+	const auto hashes = lookup_state.hashes.Values<hash_t>();
+	const auto ht_offsets = FlatVector::GetDataMutable<uint64_t>(lookup_state.ht_offsets);
+	const auto hash_salts = FlatVector::GetDataMutable<hash_t>(lookup_state.hash_salts);
+	FlatVector::SetSize(lookup_state.addresses, chunk_size);
+	lookup_state.addresses.Flatten();
+	const auto addresses = FlatVector::GetDataMutable<data_ptr_t>(lookup_state.addresses);
+
+	for (idx_t row_idx = 0; row_idx < chunk_size; row_idx++) {
+		const auto hash = hashes[row_idx].GetValue();
+		ht_offsets[row_idx] = ApplyBitMask(hash);
+		hash_salts[row_idx] = ht_entry_t::ExtractSalt(hash);
+	}
+
+	const SelectionVector *remaining_sel = FlatVector::IncrementalSelectionVector();
+	idx_t remaining_count = chunk_size;
+	idx_t found_count = 0;
+	idx_t iteration_count;
+	for (iteration_count = 0; remaining_count > 0 && iteration_count < capacity; iteration_count++) {
+		idx_t missing_count = 0;
+		idx_t compare_count = 0;
+		if (remaining_sel->IsSet()) {
+			GroupedAggregateHashTableInnerLoop<true, false>(
+			    entries, capacity, bitmask, hash_salts, ht_offsets, remaining_sel, remaining_count,
+			    lookup_state.missing_vector, lookup_state.group_compare_vector, missing_count, compare_count);
+		} else {
+			GroupedAggregateHashTableInnerLoop<false, false>(
+			    entries, capacity, bitmask, hash_salts, ht_offsets, remaining_sel, remaining_count,
+			    lookup_state.missing_vector, lookup_state.group_compare_vector, missing_count, compare_count);
+		}
+
+		for (idx_t compare_idx = 0; compare_idx < compare_count; compare_idx++) {
+			const auto index = lookup_state.group_compare_vector.get_index_unsafe(compare_idx);
+			addresses[index] = entries[ht_offsets[index]].GetPointer();
+		}
+
+		idx_t no_match_count = 0;
+		if (compare_count > 0) {
+			const auto match_count = lookup_state.row_matcher.Match(
+			    lookup_state.group_chunk, lookup_state.chunk_state.vector_data, lookup_state.group_compare_vector,
+			    compare_count, lookup_state.addresses, &lookup_state.no_match_vector, no_match_count);
+			for (idx_t match_idx = 0; match_idx < match_count; match_idx++) {
+				found_groups_out.set_index(found_count++,
+				                           lookup_state.group_compare_vector.get_index_unsafe(match_idx));
+			}
+		}
+
+		for (idx_t no_match_idx = 0; no_match_idx < no_match_count; no_match_idx++) {
+			const auto index = lookup_state.no_match_vector.get_index_unsafe(no_match_idx);
+			SaltIncrementAndWrap(ht_offsets[index], hash_salts[index], bitmask);
+		}
+		remaining_sel = &lookup_state.no_match_vector;
+		remaining_count = no_match_count;
+	}
+	if (iteration_count == capacity && remaining_count > 0) {
+		throw InternalException("Maximum outer iteration count reached in GroupedAggregateHashTable lookup");
+	}
+	std::sort(found_groups_out.data(), found_groups_out.data() + found_count);
+	return found_count;
+}
+
+void GroupedAggregateHashTable::GatherGroups(AggregateHTLookupState &state, const SelectionVector &found_groups,
+                                             idx_t found_count, DataChunk &result) const {
+	D_ASSERT(result.ColumnCount() == layout_ptr->ColumnCount() - 1);
+	D_ASSERT(state.gather_functions.size() == result.ColumnCount());
+	result.Reset();
+	for (idx_t group_idx = 0; group_idx < result.ColumnCount(); group_idx++) {
+		state.gather_functions[group_idx].Gather(*layout_ptr, state.addresses, group_idx, found_groups, found_count,
+		                                         result.data[group_idx], *FlatVector::IncrementalSelectionVector(),
+		                                         nullptr);
+	}
+	result.SetChildCardinality(found_count);
+}
+
+void GroupedAggregateHashTable::GatherGroups(AggregateHTLookupState &state, Vector &addresses,
+                                             const SelectionVector &groups, idx_t group_count,
+                                             DataChunk &result) const {
+	InitializeLookupState(state);
+	D_ASSERT(result.ColumnCount() == layout_ptr->ColumnCount() - 1);
+	result.Reset();
+	for (idx_t group_idx = 0; group_idx < result.ColumnCount(); group_idx++) {
+		state.gather_functions[group_idx].Gather(*layout_ptr, addresses, group_idx, groups, group_count,
+		                                         result.data[group_idx], *FlatVector::IncrementalSelectionVector(),
+		                                         nullptr);
+	}
+	result.SetChildCardinality(group_count);
 }
 
 struct FlushMoveState {
@@ -979,7 +1202,7 @@ void GroupedAggregateHashTable::Combine(GroupedAggregateHashTable &other) {
 	}
 }
 
-void GroupedAggregateHashTable::Combine(TupleDataCollection &other_data, optional_ptr<atomic<double>> progress) {
+void GroupedAggregateHashTable::Combine(TupleDataCollection &other_data, optional_ptr<atomic<idx_t>> combined_chunks) {
 	D_ASSERT(other_data.GetLayout().GetAggrWidth() == layout_ptr->GetAggrWidth());
 	D_ASSERT(other_data.GetLayout().GetDataWidth() == layout_ptr->GetDataWidth());
 	D_ASSERT(other_data.GetLayout().GetRowWidth() == layout_ptr->GetRowWidth());
@@ -990,8 +1213,6 @@ void GroupedAggregateHashTable::Combine(TupleDataCollection &other_data, optiona
 
 	FlushMoveState fm_state(other_data);
 
-	idx_t chunk_idx = 0;
-	const auto chunk_count = other_data.ChunkCount();
 	while (fm_state.Scan()) {
 		// Check for interrupts with each chunk
 		context.InterruptCheck();
@@ -1002,8 +1223,8 @@ void GroupedAggregateHashTable::Combine(TupleDataCollection &other_data, optiona
 			RowOperations::DestroyStates(state.row_state, *layout_ptr, fm_state.scan_state.chunk_state.row_locations);
 		}
 
-		if (progress) {
-			*progress = static_cast<double>(++chunk_idx) / static_cast<double>(chunk_count);
+		if (combined_chunks) {
+			combined_chunks->fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 
@@ -1021,18 +1242,15 @@ void GroupedAggregateHashTable::InitializeScan(AggregateHTScanState &scan_state)
 	partition->InitializeScan(scan_state.scan_states, group_indexes);
 }
 
-bool GroupedAggregateHashTable::Scan(AggregateHTScanState &scan_state, DataChunk &distinct_rows,
-                                     DataChunk &payload_rows) {
+bool GroupedAggregateHashTable::ScanGroups(AggregateHTScanState &scan_state, DataChunk &distinct_rows) {
 	if (scan_state.partition_idx >= partitioned_data->PartitionCount()) {
 		return false;
 	}
 
-	payload_rows.Reset();
 	distinct_rows.Reset();
 	auto &current_partition = partitioned_data->GetPartitions()[scan_state.partition_idx];
 
 	if (current_partition->Scan(scan_state.scan_states, distinct_rows)) {
-		FetchAggregates(distinct_rows, payload_rows);
 		return true;
 	} else {
 		if (++(scan_state.partition_idx) >= partitioned_data->PartitionCount()) {
@@ -1045,7 +1263,20 @@ bool GroupedAggregateHashTable::Scan(AggregateHTScanState &scan_state, DataChunk
 	}
 }
 
-void GroupedAggregateHashTable::ResetForNewIteration(idx_t initial_capacity, idx_t radix_bits_p) {
+bool GroupedAggregateHashTable::Scan(AggregateHTScanState &scan_state, DataChunk &distinct_rows,
+                                     DataChunk &payload_rows) {
+	payload_rows.Reset();
+	if (!ScanGroups(scan_state, distinct_rows)) {
+		return false;
+	}
+	if (distinct_rows.size() > 0) {
+		FetchAggregates(distinct_rows, payload_rows);
+	}
+	return true;
+}
+
+void GroupedAggregateHashTable::ResetForNewIteration(idx_t radix_bits_p) {
+	tuple_size_cache.count.SetInvalid();
 	// Save the previous iteration's group count before destroying aggregate states.
 	// This lets us size the pointer table based on actual prior data rather than the
 	// global sink capacity, which is typically much larger than recursive iteration sizes.
@@ -1085,10 +1316,7 @@ void GroupedAggregateHashTable::ResetForNewIteration(idx_t initial_capacity, idx
 	}
 
 	count = 0;
-	sink_count = 0;
-	skip_lookups = false;
-	enable_hll = false;
-	hll = HyperLogLog();
+	adaptivity.Reset();
 	state.dict_state.dictionary_id = string();
 
 	// Compute effective capacity based on the previous iteration's actual group count.

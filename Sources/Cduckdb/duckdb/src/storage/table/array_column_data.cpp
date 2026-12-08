@@ -27,10 +27,9 @@ void ArrayColumnData::SetDataType(ColumnDataType data_type) {
 	validity->SetDataType(data_type);
 }
 
-FilterPropagateResult ArrayColumnData::CheckZonemap(ColumnScanState &state, TableFilter &filter) {
-	// FIXME: There is nothing preventing us from supporting this, but it's not implemented yet.
-	// table filters are not supported yet for fixed size list columns
-	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+FilterPropagateResult ArrayColumnData::CheckZonemap(ColumnScanState &state, TableFilter &filter,
+                                                    optional_ptr<SegmentNode<ColumnSegment>> &checked_segment) {
+	return CheckValidityZonemap(state, filter, checked_segment, *validity);
 }
 
 void ArrayColumnData::InitializePrefetch(PrefetchState &prefetch_state, ColumnScanState &scan_state, idx_t rows) {
@@ -182,10 +181,12 @@ void ArrayColumnData::Skip(ColumnScanState &state, idx_t count) {
 
 void ArrayColumnData::InitializeAppend(ColumnAppendState &state) {
 	ColumnAppendState validity_append;
+	validity_append.transient = state.transient;
 	validity->InitializeAppend(validity_append);
 	state.child_appends.push_back(std::move(validity_append));
 
 	ColumnAppendState child_append;
+	child_append.transient = state.transient;
 	child_column->InitializeAppend(child_append);
 	state.child_appends.push_back(std::move(child_append));
 }

@@ -9,12 +9,20 @@
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
 class DatabaseInstance;
 class ClientContext;
+class Connection;
+
+//! Creates the internal connection that external resource callbacks run on (the caller's context lock is held),
+//! one callback level deeper than the caller - throws when the callbacks are nested too deeply
+DUCKDB_API unique_ptr<Connection> CreateExternalResourceCallbackConnection(DatabaseInstance &db,
+                                                                           optional_ptr<ClientContext> caller);
 
 //! An external resource this instance tracks, registered under a local name (from CREATE/REGISTER EXTERNAL
 //! RESOURCE). `name` is the local alias and the only key enforced here: `(type, handle)` identifies the
@@ -43,6 +51,29 @@ struct ExternalResource {
 //! teardown runs the deleter on a separate internal connection, under a search path that need not match the
 //! one in effect at registration. Returns empty if the callback cannot be resolved.
 string QualifyTableCallback(ClientContext &context, const string &name);
+
+//! A deleter binding for an external resource: runs `<deleter_function>(<deleter_payload>)` to tear the
+//! resource down. Used to reap a resource on a failed CREATE/REGISTER and to run DESTROY.
+class ResourceDeleter {
+public:
+	ResourceDeleter(DatabaseInstance &db, string deleter_function, Value deleter_payload, string resource_type,
+	                string resource_name);
+
+	//! The teardown query `SELECT * FROM <deleter_function>(<deleter_payload>)`, with the function name
+	//! safely quoted. Empty if there is no deleter. The single source of the teardown SQL.
+	string DeleteSQL() const;
+	//! Run the teardown on a private internal connection; throws on failure, with a retry hint.
+	void Delete();
+	//! Best-effort teardown: logs a warning on failure instead of throwing.
+	void TryDelete();
+
+private:
+	DatabaseInstance &db;
+	string deleter_function;
+	Value deleter_payload;
+	string resource_type;
+	string resource_name;
+};
 
 //! In-memory, instance-scoped manager of external resource instances (shared across connections). The
 //! external resources themselves are durable, but this manager is not: it is the instance's local view of

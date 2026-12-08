@@ -83,8 +83,9 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 		}
 
 		// We can do dictionary optimization! Re-initialize
-		output_dictionary = DictionaryVector::CreateReusableDictionary(result.GetType(), input_dictionary_size);
-		current_input_dictionary_id = input_dictionary_id;
+		// We only store the new dictionary in the state after it has been fully computed,
+		// so that a function that throws halfway through does not leave a partially initialized dictionary behind
+		auto new_dictionary = DictionaryVector::CreateReusableDictionary(result.GetType(), input_dictionary_size);
 
 		// Set up the input chunk
 		DataChunk input_chunk;
@@ -106,9 +107,12 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 
 			// Execute, storing the result in an intermediate vector, and copying it to the output dictionary
 			Vector output_intermediate(result.GetType());
-			expr.Function().GetFunctionCallback()(input_chunk, state, output_intermediate);
-			VectorOperations::Copy(output_intermediate, output_dictionary->data, count, 0, offset);
+			expr.Function().Execute(input_chunk, state, output_intermediate);
+			VectorOperations::Copy(output_intermediate, new_dictionary->data, count, 0, offset);
 		}
+
+		output_dictionary = std::move(new_dictionary);
+		current_input_dictionary_id = input_dictionary_id;
 	}
 
 	// Result references the dictionary
@@ -136,7 +140,15 @@ unique_ptr<ExpressionState> ExpressionExecutor::InitializeState(const BoundFunct
 
 	result->Finalize();
 	if (expr.Function().HasInitStateCallback()) {
-		result->local_state = expr.Function().GetInitStateCallback()(*result, expr, expr.BindInfo().get());
+		try {
+			result->local_state = expr.Function().GetInitStateCallback()(*result, expr, expr.BindInfo().get());
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (!root.inside_try || !Exception::IsExecutionError(error.Type())) {
+				throw;
+			}
+			result->init_error = std::move(error);
+		}
 	}
 	return std::move(result);
 }
@@ -169,7 +181,7 @@ static void VerifyNullHandling(const BoundFunctionExpression &expr, DataChunk &a
 	for (idx_t i = 0; i < count; i++) {
 		if (!combined_mask.RowIsValid(i) && result_validity.IsValid(i)) {
 			throw InternalException(
-			    "VerifyNullHandling failed for scalar function \"%s\": row %d has a NULL argument but the result is "
+			    "VerifyNullHandling failed for scalar function %s: row %d has a NULL argument but the result is "
 			    "not NULL - functions with default NULL handling should return NULL for any NULL input",
 			    expr.Function().GetName(), i);
 		}
@@ -182,6 +194,29 @@ static idx_t SelectBooleanResult(Vector &result, const SelectionVector *sel, idx
 	    result, sel, count, [](bool value) { return value; }, true_sel, false_sel);
 }
 
+static void SetConstantArgumentCardinality(DataChunk &arguments, vector<buffer_ptr<VectorBuffer>> &buffers) {
+	buffers.clear();
+	for (auto &arg : arguments.data) {
+		buffers.push_back(arg.GetBufferRef());
+	}
+	arguments.SetChildCardinality(1ULL);
+}
+
+static void RestoreConstantArgumentCardinality(DataChunk &arguments, vector<buffer_ptr<VectorBuffer>> &buffers,
+                                               idx_t count) {
+	for (auto &arg : arguments.data) {
+		arg.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+	arguments.SetChildCardinality(count);
+	// the function can have replaced an argument's buffer (e.g. by flattening it)
+	for (auto &buffer : buffers) {
+		if (buffer) {
+			buffer->SetVectorSize(count);
+		}
+	}
+	buffers.clear();
+}
+
 static void ExecuteConstantSelectFunction(const BoundFunctionExpression &expr, DataChunk &args, ExpressionState &state,
                                           Vector &result) {
 	D_ASSERT(args.size() == 1);
@@ -190,7 +225,7 @@ static void ExecuteConstantSelectFunction(const BoundFunctionExpression &expr, D
 
 	SelectionVector true_sel(1);
 	SelectionVector false_sel(1);
-	auto true_count = expr.Function().GetSelectCallback()(args, state, nullptr, &true_sel, &false_sel);
+	auto true_count = expr.Function().Select(args, state, nullptr, &true_sel, &false_sel);
 	*ConstantVector::GetData<bool>(result) = true_count == 1;
 }
 
@@ -218,20 +253,23 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 			}
 		}
 	}
+	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
+	if (execute_function_state.init_error.HasError()) {
+		execute_function_state.init_error.Throw();
+	}
 	if (all_constant) {
 		// if all arguments are constant temporarily set the child cardinality to 1
-		arguments.SetChildCardinality(1ULL);
+		SetConstantArgumentCardinality(arguments, execute_function_state.constant_argument_buffers);
 	} else {
 		arguments.SetChildCardinality(count);
 	}
 	arguments.Verify(context);
 
-	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	auto dictionary_executed = expr.Function().HasFunctionCallback() && !all_constant &&
 	                           execute_function_state.TryExecuteDictionaryExpression(expr, arguments, *state, result);
 	if (!dictionary_executed) {
 		if (expr.Function().HasFunctionCallback()) {
-			expr.Function().GetFunctionCallback()(arguments, *state, result);
+			expr.Function().Execute(arguments, *state, result);
 		} else if (all_constant && expr.Function().HasSelectCallback()) {
 			ExecuteConstantSelectFunction(expr, arguments, *state, result);
 		} else {
@@ -239,11 +277,7 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		}
 	}
 	if (all_constant) {
-		// restore the input cardinality
-		for (auto &arg : arguments.data) {
-			arg.SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
-		arguments.SetChildCardinality(count);
+		RestoreConstantArgumentCardinality(arguments, execute_function_state.constant_argument_buffers, count);
 		// ensure the result type is constant
 		result.FlattenAndSetConstant();
 	}
@@ -277,9 +311,13 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 			return SelectBooleanResult(result, sel, count, true_sel, false_sel);
 		}
 	}
+	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
+	if (execute_function_state.init_error.HasError()) {
+		execute_function_state.init_error.Throw();
+	}
 	if (all_constant) {
 		// if all arguments are constant we only need to run the function on one value
-		arguments.SetChildCardinality(1ULL);
+		SetConstantArgumentCardinality(arguments, execute_function_state.constant_argument_buffers);
 	} else {
 		arguments.SetChildCardinality(count);
 	}
@@ -287,19 +325,14 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 	if (all_constant) {
 		Vector result(LogicalType::BOOLEAN);
 		if (expr.Function().HasFunctionCallback()) {
-			expr.Function().GetFunctionCallback()(arguments, *state, result);
+			expr.Function().Execute(arguments, *state, result);
 			result.FlattenAndSetConstant();
 		} else {
 			ExecuteConstantSelectFunction(expr, arguments, *state, result);
 		}
-		// restore the input cardinality
-		for (auto &arg : arguments.data) {
-			arg.SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
-		arguments.SetChildCardinality(count);
+		RestoreConstantArgumentCardinality(arguments, execute_function_state.constant_argument_buffers, count);
 		return SelectBooleanResult(result, sel, count, true_sel, false_sel);
 	}
-	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	if (expr.Function().HasFunctionCallback()) {
 		Vector result(LogicalType::BOOLEAN);
 		auto dictionary_executed =
@@ -308,7 +341,7 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 			return SelectBooleanResult(result, sel, count, true_sel, false_sel);
 		}
 	}
-	return expr.Function().GetSelectCallback()(arguments, *state, sel, true_sel, false_sel);
+	return expr.Function().Select(arguments, *state, sel, true_sel, false_sel);
 }
 
 } // namespace duckdb

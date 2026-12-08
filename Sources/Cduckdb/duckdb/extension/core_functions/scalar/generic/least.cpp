@@ -1,5 +1,6 @@
-#include "duckdb/common/operator/comparison_operators.hpp"
 #include "core_functions/scalar/generic_functions.hpp"
+#include "duckdb/common/operator/comparison_operators.hpp"
+#include "duckdb/common/smaller_binary.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -222,8 +223,13 @@ unique_ptr<BaseStatistics> PropagateLeastGreatestStats(ClientContext &context, F
 	}
 
 	auto result = NumericStats::CreateEmpty(return_type);
-	NumericStats::SetMin(result, IS_LEAST ? std::move(loose) : std::move(anchored));
-	NumericStats::SetMax(result, IS_LEAST ? std::move(anchored) : std::move(loose));
+	if constexpr (IS_LEAST) {
+		NumericStats::SetMin(result, loose);
+		NumericStats::SetMax(result, anchored);
+	} else {
+		NumericStats::SetMin(result, anchored);
+		NumericStats::SetMax(result, loose);
+	}
 	result.Set(StatsInfo::CAN_HAVE_VALID_VALUES);
 	if (!has_nonnull_input) {
 		// the result is NULL only if all inputs are NULL
@@ -233,15 +239,14 @@ unique_ptr<BaseStatistics> PropagateLeastGreatestStats(ClientContext &context, F
 }
 
 template <class LEAST_GREATER_OP>
-unique_ptr<FunctionData> BindLeastGreatest(BindScalarFunctionInput &input) {
+void LeastGreatestResolveTypes(ResolveScalarFunctionTypesInput &input) {
 	auto &context = input.GetClientContext();
 	auto &bound_function = input.GetBoundFunction();
-	auto &arguments = input.GetArguments();
-	LogicalType child_type = ExpressionBinder::GetExpressionReturnType(*arguments[0]);
-	for (idx_t i = 1; i < arguments.size(); i++) {
-		auto arg_type = ExpressionBinder::GetExpressionReturnType(*arguments[i]);
+	LogicalType child_type = ExpressionBinder::GetExpressionReturnType(input.GetArgument(0));
+	for (idx_t i = 1; i < input.GetArgumentCount(); i++) {
+		auto arg_type = ExpressionBinder::GetExpressionReturnType(input.GetArgument(i));
 		if (!LogicalType::TryGetMaxLogicalType(context, child_type, arg_type, child_type)) {
-			throw BinderException(arguments[i]->GetQueryLocation(),
+			throw BinderException(input.GetArgument(i).GetQueryLocation(),
 			                      "Cannot combine types of %s and %s - an explicit cast is required",
 			                      child_type.ToString(), arg_type.ToString());
 		}
@@ -260,7 +265,7 @@ unique_ptr<FunctionData> BindLeastGreatest(BindScalarFunctionInput &input) {
 	}
 	using OP = typename LEAST_GREATER_OP::OP;
 	switch (child_type.InternalType()) {
-#ifndef DUCKDB_SMALLER_BINARY
+#if !DUCKDB_SMALLER_BINARY(least_greatest_types)
 	case PhysicalType::BOOL:
 	case PhysicalType::INT8:
 		bound_function.SetFunctionCallback(LeastGreatestFunction<int8_t, OP>);
@@ -294,14 +299,15 @@ unique_ptr<FunctionData> BindLeastGreatest(BindScalarFunctionInput &input) {
 		arg = child_type;
 	}
 	bound_function.SetReturnType(child_type);
-	return nullptr;
 }
 
 template <class OP>
 ScalarFunction GetLeastGreatestFunction() {
-	return ScalarFunction({LogicalType::ANY}, LogicalType::ANY, nullptr, BindLeastGreatest<OP>,
-	                      PropagateLeastGreatestStats<OP>, nullptr, LogicalType::ANY, FunctionStability::CONSISTENT,
-	                      FunctionNullHandling::SPECIAL_HANDLING);
+	ScalarFunction fun({{"arg1", LogicalType::ANY}}, LogicalType::ANY, nullptr, nullptr,
+	                   PropagateLeastGreatestStats<OP>, nullptr, LogicalType::ANY, FunctionStability::CONSISTENT,
+	                   FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetResolveTypesCallback(LeastGreatestResolveTypes<OP>);
+	return fun;
 }
 
 template <class OP>

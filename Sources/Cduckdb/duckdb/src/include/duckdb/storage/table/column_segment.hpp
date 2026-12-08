@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/enums/scan_vector_type.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/compression_function.hpp"
@@ -42,7 +43,8 @@ public:
 	ColumnSegment(DatabaseInstance &db, shared_ptr<BlockHandle> block, const ColumnSegmentType segment_type,
 	              const idx_t count, const CompressionFunction &function_p, BaseStatistics statistics,
 	              const block_id_t block_id_p, const idx_t offset, const idx_t segment_size_p,
-	              unique_ptr<ColumnSegmentState> segment_state_p = nullptr);
+	              unique_ptr<ColumnSegmentState> segment_state_p = nullptr,
+	              optional<uint32_t> data_size_in_bytes = optional<uint32_t>());
 	//! Construct a column segment from another column segment.
 	//! The other column segment becomes invalid (std::move).
 	ColumnSegment(ColumnSegment &other);
@@ -50,13 +52,10 @@ public:
 
 public:
 	static unique_ptr<ColumnSegment> CreatePersistentSegment(DatabaseInstance &db, BlockManager &block_manager,
-	                                                         block_id_t id, idx_t offset, idx_t count,
-	                                                         CompressionType compression_type,
-	                                                         BaseStatistics statistics,
-	                                                         unique_ptr<ColumnSegmentState> segment_state);
+	                                                         DataPointer &data_pointer);
 	static unique_ptr<ColumnSegment> CreateTransientSegment(DatabaseInstance &db, const CompressionFunction &function,
 	                                                        const LogicalType &type, const idx_t segment_size,
-	                                                        BlockManager &block_manager);
+	                                                        BlockManager &block_manager, bool zero_initialize = false);
 
 public:
 	void InitializePrefetch(PrefetchState &prefetch_state, ColumnScanState &scan_state);
@@ -64,7 +63,8 @@ public:
 	//! Scan one vector from this segment
 	void Scan(ColumnScanState &state, idx_t scan_count, Vector &result, idx_t result_offset, ScanVectorType scan_type);
 	//! Scan a subset of a vector (defined by the selection vector)
-	void Select(ColumnScanState &state, idx_t scan_count, Vector &result, const SelectionVector &sel, idx_t sel_count);
+	void Select(ColumnScanState &state, idx_t scan_count, Vector &result, const SelectionVector &sel, idx_t sel_count,
+	            idx_t result_offset, ScanVectorType scan_type);
 	//! Scan one vector while applying a filter to the vector, returning only the matching elements
 	void Filter(ColumnScanState &state, idx_t scan_count, Vector &result, SelectionVector &sel, idx_t &sel_count,
 	            const TableFilter &filter, TableFilterState &filter_state);
@@ -103,6 +103,8 @@ public:
 	//! Updates pointers to refer to the given block and offset. This is only used
 	//! when sharing a block among segments. This is invoked only AFTER the block is written.
 	void MarkAsPersistent(shared_ptr<BlockHandle> block, uint32_t offset_in_block);
+	//! Read the copy in the partial block from now on, so the segment's own buffer can be freed.
+	void UsePackedCopy(shared_ptr<BlockHandle> block, uint32_t offset_in_block);
 	void SetBlock(shared_ptr<BlockHandle> block, uint32_t offset);
 	//! Gets a data pointer from a persistent column segment
 	DataPointer GetDataPointer(idx_t row_start);
@@ -122,8 +124,15 @@ public:
 	}
 
 	idx_t GetBlockOffset() const {
-		D_ASSERT(segment_type == ColumnSegmentType::PERSISTENT || offset == 0);
 		return offset;
+	}
+
+	const optional<uint32_t> &GetDataSize() const {
+		return data_size_in_bytes;
+	}
+
+	void SetByteSize(uint32_t data_size_in_bytes_p) {
+		data_size_in_bytes = data_size_in_bytes_p;
 	}
 
 	optional_ptr<CompressedSegmentState> GetSegmentState() const {
@@ -175,6 +184,8 @@ private:
 	idx_t offset;
 	//! The allocated segment size, which is bounded by Storage::BLOCK_SIZE
 	idx_t segment_size;
+	//! Number of bytes occupied by this segment within its block, if recorded
+	optional<uint32_t> data_size_in_bytes;
 	//! Storage associated with the compressed segment
 	unique_ptr<CompressedSegmentState> segment_state;
 	//! The statistics for the segment

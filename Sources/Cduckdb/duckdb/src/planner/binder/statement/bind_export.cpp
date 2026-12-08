@@ -46,10 +46,11 @@ string SanitizeExportIdentifier(const Identifier &str) {
 	return result;
 }
 
-bool ReferencedTableIsOrdered(const Identifier &referenced_table, catalog_entry_vector_t &ordered) {
+bool ReferencedTableIsOrdered(const TableCatalogEntry &referencing_table, const Identifier &referenced_table,
+                              catalog_entry_vector_t &ordered) {
 	for (auto &entry : ordered) {
 		auto &table_entry = entry.get().Cast<TableCatalogEntry>();
-		if (table_entry.name == referenced_table) {
+		if (&table_entry.ParentSchema() == &referencing_table.ParentSchema() && table_entry.name == referenced_table) {
 			// The referenced table is already ordered
 			return true;
 		}
@@ -79,7 +80,7 @@ void ScanForeignKeyTable(catalog_entry_vector_t &ordered, catalog_entry_vector_t
 				// This table references a table, don't move it yet
 				move_to_ordered = false;
 				break;
-			} else if (!ReferencedTableIsOrdered(fk.info.table, ordered)) {
+			} else if (!ReferencedTableIsOrdered(table_entry, fk.info.table, ordered)) {
 				// The table that it references isn't ordered yet
 				move_to_ordered = false;
 				break;
@@ -134,14 +135,18 @@ static unique_ptr<QueryNode> CreateSelectStatement(CopyStatement &stmt, child_li
 	return std::move(statement);
 }
 
-unique_ptr<LogicalOperator> Binder::UnionOperators(vector<unique_ptr<LogicalOperator>> nodes) {
+unique_ptr<LogicalOperator> Binder::UnionOperators(vector<unique_ptr<LogicalOperator>> nodes, idx_t column_count,
+                                                   TableIndex table_index) {
 	if (nodes.empty()) {
 		return nullptr;
 	}
 	if (nodes.size() == 1) {
 		return std::move(nodes[0]);
 	}
-	return make_uniq<LogicalSetOperation>(GenerateTableIndex(), 1U, std::move(nodes),
+	if (!table_index.IsValid()) {
+		table_index = GenerateTableIndex();
+	}
+	return make_uniq<LogicalSetOperation>(table_index, column_count, std::move(nodes),
 	                                      LogicalOperatorType::LOGICAL_UNION, true, false);
 }
 
@@ -151,13 +156,15 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 	result.types = {LogicalType::BOOLEAN};
 	result.names = {"Success"};
 
-	// bind copy options
-	BindCopyOptions(*stmt.info);
+	BindCopyFormat(*stmt.info);
+	stmt.info->format = StringUtil::Lower(stmt.info->format);
 
 	// lookup the format in the catalog
 	auto &copy_function = Catalog::GetEntry<CopyFunctionCatalogEntry>(
 	    context,
 	    QualifiedName(Identifier::InvalidCatalog(), Identifier::DefaultSchema(), Identifier(stmt.info->format)));
+	// bind copy options
+	BindCopyOptions(*stmt.info, copy_function.function);
 	if (!copy_function.function.copy_to_bind && !copy_function.function.plan) {
 		throw NotImplementedException("COPY TO is not supported for FORMAT \"%s\"", stmt.info->format);
 	}
@@ -167,6 +174,10 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 	catalog_entry_vector_t tables;
 	auto schemas = Catalog::GetSchemas(context, catalog);
 	for (auto &schema : schemas) {
+		auto &schema_entry = schema.get();
+		if (schema_entry.ParentCatalog().IsTemporaryCatalog()) {
+			continue;
+		}
 		schema.get().Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
 			if (entry.type == CatalogType::TABLE_ENTRY) {
 				tables.push_back(entry.Cast<TableCatalogEntry>());
@@ -187,7 +198,7 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 			}
 			auto &fk = constraint->Cast<ForeignKeyConstraint>();
 			if (fk.info.type == ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE) {
-				throw BinderException("Failed to export database: table \"%s\" has a self-referencing foreign key "
+				throw BinderException("Failed to export database: table %s has a self-referencing foreign key "
 				                      "constraint which is currently not supported for exporting",
 				                      table.name);
 			}
@@ -224,7 +235,8 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 			id++;
 		}
 		info->is_from = false;
-		info->SetQualifiedName(QualifiedName(Identifier(catalog), table.schema.name, table.name));
+		// carry the full (possibly nested) schema path of the exported table
+		info->SetQualifiedName(table.schema.GetQualifiedName(table.name));
 
 		// We can not export generated columns
 		child_list_t<LogicalType> select_list;
@@ -241,8 +253,7 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 		}
 
 		ExportedTableData exported_data;
-		exported_data.qualified_name =
-		    QualifiedName(Identifier(catalog), info->GetQualifiedName().Schema(), info->Table());
+		exported_data.qualified_name = info->GetQualifiedName();
 
 		exported_data.file_path = info->file_path;
 
@@ -294,7 +305,7 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 	auto &function = copy_function.function;
 	if (function.copy_options) {
 		auto copy_options = GetFullCopyOptionsList(function, CopyOptionMode::READ_ONLY);
-		vector<string> erased_options;
+		vector<Identifier> erased_options;
 		for (auto &entry : options) {
 			if (copy_options.find(entry.first) == copy_options.end()) {
 				erased_options.push_back(entry.first);
@@ -316,7 +327,6 @@ BoundStatement Binder::Bind(ExportStatement &stmt) {
 	result.plan = std::move(export_node);
 
 	auto &properties = GetStatementProperties();
-	properties.output_type = QueryResultOutputType::FORCE_MATERIALIZED;
 	properties.return_type = StatementReturnType::NOTHING;
 	return result;
 }

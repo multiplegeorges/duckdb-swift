@@ -1,6 +1,15 @@
 #line 0 "src/optimizer/aggregate_function_rewriter.cpp"
 #include "src/optimizer/aggregate_function_rewriter.cpp"
 
+#line 0 "src/optimizer/aggregate_reuse.cpp"
+#include "src/optimizer/aggregate_reuse.cpp"
+
+#line 0 "src/optimizer/aggregate_rewrite.cpp"
+#include "src/optimizer/aggregate_rewrite.cpp"
+
+#line 0 "src/optimizer/aggregate_rewrite_helper.cpp"
+#include "src/optimizer/aggregate_rewrite_helper.cpp"
+
 #line 0 "src/optimizer/build_probe_side_optimizer.cpp"
 #include "src/optimizer/build_probe_side_optimizer.cpp"
 
@@ -19,6 +28,9 @@
 #line 0 "src/optimizer/compressed_materialization.cpp"
 #include "src/optimizer/compressed_materialization.cpp"
 
+#line 0 "src/optimizer/constant_or_null_simplification.cpp"
+#include "src/optimizer/constant_or_null_simplification.cpp"
+
 #line 0 "src/optimizer/cse_optimizer.cpp"
 #include "src/optimizer/cse_optimizer.cpp"
 
@@ -27,6 +39,15 @@
 
 #line 0 "src/optimizer/cte_inlining.cpp"
 #include "src/optimizer/cte_inlining.cpp"
+
+#line 0 "src/optimizer/cte_join_filter_collector.cpp"
+#include "src/optimizer/cte_join_filter_collector.cpp"
+
+#line 0 "src/optimizer/cte_join_filter_pusher.cpp"
+#include "src/optimizer/cte_join_filter_pusher.cpp"
+
+#line 0 "src/optimizer/cte_runtime_filter_pushdown.cpp"
+#include "src/optimizer/cte_runtime_filter_pushdown.cpp"
 
 #line 0 "src/optimizer/deliminator.cpp"
 #include "src/optimizer/deliminator.cpp"
@@ -49,6 +70,9 @@
 #line 0 "src/optimizer/filter_pushdown.cpp"
 #include "src/optimizer/filter_pushdown.cpp"
 
+#line 0 "src/optimizer/filter_statistics.cpp"
+#include "src/optimizer/filter_statistics.cpp"
+
 #line 0 "src/optimizer/grouping_sets_optimizer.cpp"
 #include "src/optimizer/grouping_sets_optimizer.cpp"
 
@@ -70,6 +94,12 @@
 #line 0 "src/optimizer/limit_pushdown.cpp"
 #include "src/optimizer/limit_pushdown.cpp"
 
+#line 0 "src/optimizer/materialized_aggregate_reuse.cpp"
+#include "src/optimizer/materialized_aggregate_reuse.cpp"
+
+#line 0 "src/optimizer/multi_stage_aggregate_rewriter.cpp"
+#include "src/optimizer/multi_stage_aggregate_rewriter.cpp"
+
 #line 0 "src/optimizer/optimizer.cpp"
 #include "src/optimizer/optimizer.cpp"
 
@@ -81,6 +111,9 @@
 
 #line 0 "src/optimizer/partitioned_execution.cpp"
 #include "src/optimizer/partitioned_execution.cpp"
+
+#line 0 "src/optimizer/projection_placement.cpp"
+#include "src/optimizer/projection_placement.cpp"
 
 #line 0 "src/optimizer/projection_pullup.cpp"
 #include "src/optimizer/projection_pullup.cpp"
@@ -94,6 +127,9 @@
 #line 0 "src/optimizer/remove_duplicate_groups.cpp"
 #include "src/optimizer/remove_duplicate_groups.cpp"
 
+#line 0 "src/optimizer/remove_redundant_order_keys.cpp"
+#include "src/optimizer/remove_redundant_order_keys.cpp"
+
 #line 0 "src/optimizer/remove_unused_columns.cpp"
 #include "src/optimizer/remove_unused_columns.cpp"
 
@@ -103,11 +139,17 @@
 #line 0 "src/optimizer/row_number_rewriter.cpp"
 #include "src/optimizer/row_number_rewriter.cpp"
 
+#line 0 "src/optimizer/runtime_filter_cast.cpp"
+#include "src/optimizer/runtime_filter_cast.cpp"
+
 #line 0 "src/optimizer/sampling_pushdown.cpp"
 #include "src/optimizer/sampling_pushdown.cpp"
 
 #line 0 "src/optimizer/scalar_fn_pushdown.cpp"
 #include "src/optimizer/scalar_fn_pushdown.cpp"
+
+#line 0 "src/optimizer/self_join_aggregate.cpp"
+#include "src/optimizer/self_join_aggregate.cpp"
 
 #line 0 "src/optimizer/statistics_propagator.cpp"
 #include "src/optimizer/statistics_propagator.cpp"

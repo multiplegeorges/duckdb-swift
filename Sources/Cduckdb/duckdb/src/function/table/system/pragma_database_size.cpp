@@ -1,4 +1,5 @@
 #include "duckdb/function/table/system_functions.hpp"
+#include "duckdb/catalog/catalog.hpp"
 
 #include "duckdb/common/to_string.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -22,7 +23,7 @@ struct PragmaDatabaseSizeData : public GlobalTableFunctionState {
 };
 
 static unique_ptr<FunctionData> PragmaDatabaseSizeBind(ClientContext &context, TableFunctionBindInput &input,
-                                                       vector<LogicalType> &return_types, vector<string> &names) {
+                                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names.emplace_back("database_name");
 	return_types.emplace_back(LogicalType::VARCHAR);
 
@@ -81,7 +82,7 @@ void PragmaDatabaseSizeFunction(ClientContext &context, TableFunctionInput &data
 
 	for (; data.index < data.databases.size() && row < STANDARD_VECTOR_SIZE; data.index++) {
 		auto &db = *data.databases[data.index];
-		if (db.IsSystem() || db.IsTemporary()) {
+		if (db.IsSystem() || db.IsTemporary() || db.GetVisibility() == AttachVisibility::HIDDEN) {
 			continue;
 		}
 		auto ds = db.GetCatalog().GetDatabaseSize(context);

@@ -88,6 +88,16 @@ struct ParquetBloomFilterEntry {
 	idx_t column_idx;
 };
 
+//! The page index of one column chunk, buffered until the footer is written
+struct ParquetPageIndexEntry {
+	idx_t row_group_idx = 0;
+	idx_t column_idx = 0;
+	//! The ColumnIndex is only written when every page has (or needs no) min/max statistics
+	bool has_column_index = false;
+	duckdb_parquet::ColumnIndex column_index;
+	duckdb_parquet::OffsetIndex offset_index;
+};
+
 enum class ParquetVersion : uint8_t {
 	V1 = 1, //! Excludes DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, BYTE_STREAM_SPLIT
 	V2 = 2, //! Includes the encodings above
@@ -151,6 +161,8 @@ public:
 struct ParquetWriterOptions {
 	//! The file path to use for the written parquet file
 	string file_name;
+	//! The flags to use when opening the written parquet file
+	FileOpenFlags open_flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
 	//! Types of the columns
 	vector<LogicalType> sql_types;
 	//! Names of the columns
@@ -167,8 +179,12 @@ struct ParquetWriterOptions {
 	optional_idx dictionary_size_limit;
 	//! The maximum bytes of string-data to put into the dictionary, per column/field
 	idx_t string_dictionary_page_size_limit;
+	//! The maximum uncompressed size of a data page
+	idx_t data_page_size_limit;
 	//! Whether to use bloom filters or not
 	bool enable_bloom_filters;
+	//! Whether to write the page index (ColumnIndex and OffsetIndex per column chunk)
+	bool write_page_index;
 	//! Maximum ratio of false-positives to allow in the written bloom filter
 	double bloom_filter_false_positive_ratio;
 	//! For the given 'codec', the compression level to use
@@ -231,8 +247,15 @@ public:
 	idx_t StringDictionaryPageSizeLimit() const {
 		return options.string_dictionary_page_size_limit;
 	}
+	idx_t DataPageSizeLimit() const {
+		return options.data_page_size_limit;
+	}
 	bool EnableBloomFilters() const {
 		return options.enable_bloom_filters;
+	}
+	bool WritePageIndex() const {
+		// the page index of an encrypted file would have to be encrypted as well - not supported (yet)
+		return options.write_page_index && !options.encryption_config;
 	}
 	double BloomFilterFalsePositiveRatio() const {
 		return options.bloom_filter_false_positive_ratio;
@@ -273,9 +296,11 @@ public:
 	                              bool write_timestamp_as_int96 = false);
 
 	void BufferBloomFilter(idx_t col_idx, unique_ptr<ParquetBloomFilter> bloom_filter);
+	void BufferPageIndex(idx_t col_idx, ParquetPageIndexEntry page_index);
 	void SetWrittenStatistics(CopyFunctionFileStatistics &written_stats);
 	void FlushColumnStats(idx_t col_idx, duckdb_parquet::ColumnChunk &chunk,
 	                      optional_ptr<ColumnWriterStatistics> writer_stats);
+	void FlushNestedColumnStats(idx_t schema_idx, idx_t null_count, idx_t num_values);
 	void InitializePreprocessing(unique_ptr<ParquetWriteTransformData> &transform_data);
 	void InitializeSchemaElements();
 
@@ -307,6 +332,7 @@ private:
 
 	unique_ptr<GeoParquetFileMetadata> geoparquet_data;
 	vector<ParquetBloomFilterEntry> bloom_filters;
+	vector<ParquetPageIndexEntry> page_indexes;
 
 	optional_ptr<CopyFunctionFileStatistics> written_stats;
 	unique_ptr<ParquetStatsAccumulator> stats_accumulator;

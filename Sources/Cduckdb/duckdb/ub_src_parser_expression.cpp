@@ -52,6 +52,9 @@
 #line 0 "src/parser/expression/type_expression.cpp"
 #include "src/parser/expression/type_expression.cpp"
 
+#line 0 "src/parser/expression/value_expression.cpp"
+#include "src/parser/expression/value_expression.cpp"
+
 #line 0 "src/parser/expression/window_expression.cpp"
 #include "src/parser/expression/window_expression.cpp"
 

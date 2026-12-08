@@ -11,17 +11,21 @@ SetColumnCommentInfo::SetColumnCommentInfo()
       catalog_entry_type(CatalogType::INVALID), column_name(""), comment_value(Value()) {
 }
 
-SetColumnCommentInfo::SetColumnCommentInfo(Identifier catalog, Identifier schema, Identifier name,
-                                           Identifier column_name, Value comment_value, OnEntryNotFound if_not_found)
-    : AlterInfo(AlterType::SET_COLUMN_COMMENT, QualifiedName(std::move(catalog), std::move(schema), std::move(name)),
-                if_not_found),
+SetColumnCommentInfo::SetColumnCommentInfo(QualifiedName qualified_name, Identifier column_name, Value comment_value,
+                                           OnEntryNotFound if_not_found)
+    : AlterInfo(AlterType::SET_COLUMN_COMMENT, std::move(qualified_name), if_not_found),
       catalog_entry_type(CatalogType::INVALID), column_name(std::move(column_name)),
       comment_value(std::move(comment_value)) {
 }
 
+SetColumnCommentInfo::SetColumnCommentInfo(Identifier catalog, Identifier schema, Identifier name,
+                                           Identifier column_name, Value comment_value, OnEntryNotFound if_not_found)
+    : SetColumnCommentInfo(QualifiedName(std::move(catalog), std::move(schema), std::move(name)),
+                           std::move(column_name), std::move(comment_value), if_not_found) {
+}
+
 unique_ptr<AlterInfo> SetColumnCommentInfo::Copy() const {
-	auto result = make_uniq<SetColumnCommentInfo>(GetQualifiedName().Catalog(), GetQualifiedName().Schema(),
-	                                              GetQualifiedName().Name(), column_name, comment_value, if_not_found);
+	auto result = make_uniq<SetColumnCommentInfo>(GetQualifiedName(), column_name, comment_value, if_not_found);
 	result->type = type;
 	return std::move(result);
 }
@@ -40,11 +44,8 @@ string SetColumnCommentInfo::ToString() const {
 }
 
 optional_ptr<CatalogEntry> SetColumnCommentInfo::TryResolveCatalogEntry(CatalogEntryRetriever &retriever) {
-	EntryLookupInfo lookup_info(CatalogType::TABLE_ENTRY, QualifiedName(GetQualifiedName().Name()));
-	auto entry = retriever.GetEntry(
-	    EntryLookupInfo(lookup_info, QualifiedName(GetQualifiedName().Catalog(), GetQualifiedName().Schema(),
-	                                               lookup_info.GetEntryIdentifier())),
-	    if_not_found);
+	EntryLookupInfo lookup_info(CatalogType::TABLE_ENTRY, GetQualifiedName());
+	auto entry = retriever.GetEntry(lookup_info, if_not_found);
 
 	if (entry) {
 		catalog_entry_type = entry->type;

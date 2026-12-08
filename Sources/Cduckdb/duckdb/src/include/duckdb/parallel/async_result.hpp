@@ -16,6 +16,8 @@
 
 namespace duckdb {
 
+class ClientContext;
+class DataChunk;
 class InterruptState;
 class TaskExecutor;
 class Executor;
@@ -51,12 +53,22 @@ public:
 	//! needs to be called with non-empty async_tasks and from BLOCKED state, will empty the async_tasks and transform
 	//! into INVALID
 	void ScheduleTasks(InterruptState &interrupt_state, Executor &executor);
-	//! Execute tasks synchronously at callsite
+	//! Execute tasks synchronously at callsite, one after the other
 	//! needs to be called with non-empty async_tasks and from BLOCKED state, will empty the async_tasks and transform
 	//! into HAVE_MORE_OUTPUT
 	void ExecuteTasksSynchronously();
+	//! Execute tasks synchronously at callsite, side by side on the result's pool: the calling thread works on them
+	//! too and returns when all of them are done. Same preconditions and result as the overload above.
+	void ExecuteTasksSynchronously(ClientContext &context);
 
 	static AsyncResultType GetAsyncResultType(SourceResultType s);
+	//! Wraps tasks into a BLOCKED result, or HAVE_MORE_OUTPUT when there are none
+	static AsyncResult FromTasks(vector<unique_ptr<AsyncTask>> &&tasks,
+	                             TaskSchedulerType pool_type = TaskSchedulerType::REGULAR);
+	//! FINISHED when the chunk is empty, HAVE_MORE_OUTPUT otherwise
+	static AsyncResult FromChunk(const DataChunk &chunk);
+	//! Maps a non-BLOCKED result to a SourceResultType, IMPLICIT resolves through the chunk size
+	static SourceResultType GetSourceResultType(AsyncResultType type, idx_t chunk_size);
 
 	//! Check whether there are tasks associated
 	bool HasTasks() const;
@@ -65,7 +77,8 @@ public:
 	vector<unique_ptr<AsyncTask>> &&ExtractAsyncTasks();
 
 #ifdef DUCKDB_DEBUG_ASYNC_SINK_SOURCE
-	static vector<unique_ptr<AsyncTask>> GenerateTestTasks();
+	//! Randomly generate a BLOCKED test result, returns false if no test tasks were generated
+	static bool TryGenerateTestResult(AsyncResult &result);
 #endif
 
 	static AsyncResultsExecutionMode

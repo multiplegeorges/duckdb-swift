@@ -67,7 +67,7 @@ struct CastCollect final : LogicalOperatorVisitor {
 	CastCollect(Analyses &analyses, const Projections &projections);
 	void VisitOperator(LogicalOperator &op) override;
 	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *ptr) override;
-	unique_ptr<Expression> VisitReplace(BoundCastExpression &expr, unique_ptr<Expression> *ptr) override;
+	unique_ptr<Expression> VisitReplace(BoundFunctionExpression &expr, unique_ptr<Expression> *ptr) override;
 };
 
 /*
@@ -81,16 +81,20 @@ struct CastReplace final : LogicalOperatorVisitor {
 
 	CastReplace(Analyses &analyses, const Projections &aliases);
 	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *ptr) override;
-	unique_ptr<Expression> VisitReplace(BoundCastExpression &expr, unique_ptr<Expression> *ptr) override;
+	unique_ptr<Expression> VisitReplace(BoundFunctionExpression &expr, unique_ptr<Expression> *ptr) override;
 };
 
 void FindGetsAndProjections(LogicalOperator &op, Analyses &analyses, Projections &aliases);
 
 struct GetBinding {
 	GetAnalysis &analysis;
+	// Column index within LogicalGet
 	ProjectionIndex column_index;
 	// If column binding was part of a projection, this is non-nullptr
 	LogicalProjection *projection;
+	// If column binding was part of projection, column index within
+	// LogicalProjection wrapping a LogicalGet
+	ProjectionIndex projection_column_index;
 };
 
 /*
@@ -116,11 +120,11 @@ unique_ptr<LogicalOperator> PushdownOptimize(ClientContext &context, unique_ptr<
 			if (expr == nullptr) { // Conflict for column
 				continue;
 			}
-			if (analysis.get.GetColumnIds()[column_index].IsVirtualColumn()) {
-				continue;
-			}
+			// Resolve() never yields a virtual column as a candidate
+			D_ASSERT(!analysis.get.GetColumnIds()[column_index].IsVirtualColumn());
 			TableFunctionProjectionExpressionInput input {analysis.get, *expr, column_index};
 			if (analysis.get.function.projection_expression_pushdown(context, input)) {
+				analysis.get.has_pushed_projection = true;
 				analysis.get.returned_types[analysis.StorageIndex(column_index)] = expr->GetReturnType();
 				if (!analysis.get.types.empty()) {
 					analysis.get.ResolveOperatorTypes();

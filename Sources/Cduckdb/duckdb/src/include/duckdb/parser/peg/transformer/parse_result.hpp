@@ -1,6 +1,7 @@
 #pragma once
 #include "utf8proc_wrapper.hpp"
 #include "duckdb/common/arena_linked_list.hpp"
+#include "duckdb/common/array_ptr.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -61,6 +62,8 @@ inline string TokenTypeToString(TokenType type) {
 }
 
 class PEGTransformer; // Forward declaration
+struct CompiledGrammarRule;
+class Matcher;
 
 enum class ParseResultType : uint8_t {
 	LIST,
@@ -76,6 +79,7 @@ enum class ParseResultType : uint8_t {
 	NUMBER,
 	STRING,
 	END_OF_INPUT,
+	TOKEN,
 	INVALID
 };
 
@@ -107,6 +111,8 @@ inline const char *ParseResultToString(ParseResultType type) {
 		return "STRING";
 	case ParseResultType::END_OF_INPUT:
 		return "END_OF_INPUT";
+	case ParseResultType::TOKEN:
+		return "TOKEN";
 	case ParseResultType::INVALID:
 		return "INVALID";
 	}
@@ -115,7 +121,9 @@ inline const char *ParseResultToString(ParseResultType type) {
 
 class ParseResult {
 public:
-	explicit ParseResult(ParseResultType type, optional_idx offset) : type(type), offset(offset) {
+	explicit ParseResult(ParseResultType type, optional_idx offset, optional_idx length = optional_idx())
+	    : type(type), has_offset(offset.IsValid()), has_length(length.IsValid()),
+	      offset(offset.IsValid() ? offset.GetIndex() : 0), length(length.IsValid() ? length.GetIndex() : 0) {
 	}
 	virtual ~ParseResult() = default;
 
@@ -126,20 +134,70 @@ public:
 	TARGET &Cast() {
 		if (TARGET::TYPE != ParseResultType::INVALID && type != TARGET::TYPE) {
 			throw InternalException("Failed to cast parse result of type %s to type %s for rule %s",
-			                        ParseResultToString(TARGET::TYPE), ParseResultToString(type), name);
+			                        ParseResultToString(TARGET::TYPE), ParseResultToString(type), Name());
 		}
 		return reinterpret_cast<TARGET &>(*this);
 	}
 
+	optional_ptr<const CompiledGrammarRule> rule;
 	ParseResultType type;
-	string name;
-	optional_idx offset;
+	//! Set when a collapsible rule handed this result out in place of its own, so the transformer runs this
+	//! result's rule rather than the one the parent asked for
+	bool collapsed = false;
+
+	void SetRule(const CompiledGrammarRule &rule_p) {
+		rule = rule_p;
+	}
+	//! The name of the rule (or matcher) that produced this result. Rule names live in the compiled grammar and
+	//! outlive every parse, so a result points at one instead of owning a copy of it.
+	const string &Name() const {
+		static const string EMPTY;
+		return name ? *name : EMPTY;
+	}
+	//! Only a pointer to the name is kept, so these only take a grammar object that owns it, or a result that already
+	//! points at one.
+	inline void SetNameFrom(const CompiledGrammarRule &rule_p);
+	inline void SetNameFrom(const Matcher &matcher_p);
+	void SetNameFrom(const ParseResult &other) {
+		name = other.name;
+	}
+	optional_ptr<const CompiledGrammarRule> GetRule() const {
+		return rule;
+	}
+
+	optional_idx GetOffset() const {
+		return has_offset ? optional_idx(offset) : optional_idx();
+	}
+
+	optional_idx GetLength() const {
+		return has_length ? optional_idx(length) : optional_idx();
+	}
+
+	//! Returns the source location [offset, offset+length) of this parse result (length 0 when unknown)
+	QueryLocation GetLocation() const {
+		if (!has_offset) {
+			return QueryLocation();
+		}
+		return QueryLocation(offset, has_length ? length : 0);
+	}
+
+	//! Grow this result's location so it encloses the given child's location (used to build composite
+	//! locations bottom-up)
+	void EncloseChild(const ParseResult &child) {
+		auto child_location = child.GetLocation();
+		if (!has_offset || !child_location.IsValid()) {
+			return;
+		}
+		auto enclosing = GetLocation().Merge(child_location);
+		length = enclosing.length;
+		has_length = true;
+	}
 
 	virtual void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
 	                              const std::string &indent, bool is_last) const {
 		ss << indent << (is_last ? "└─" : "├─") << " " << ParseResultToString(type);
-		if (!name.empty()) {
-			ss << " (" << name << ")";
+		if (!Name().empty()) {
+			ss << " (" << Name() << ")";
 		}
 	}
 
@@ -151,20 +209,45 @@ public:
 		ToStringInternal(ss, visited, "", true);
 		return ss.str();
 	}
+
+private:
+	//! Keep validity flags with the small metadata fields, without narrowing source positions.
+	bool has_offset;
+	bool has_length;
+	idx_t offset;
+	//! For leaf tokens the token length; for composite results the enclosing extent of children.
+	idx_t length;
+	const string *name = nullptr;
 };
 
 struct IdentifierParseResult : ParseResult {
 	static constexpr ParseResultType TYPE = ParseResultType::IDENTIFIER;
 	Identifier identifier;
 
-	explicit IdentifierParseResult(string identifier_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), identifier(std::move(identifier_p)) {
+	explicit IdentifierParseResult(string identifier_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), identifier(std::move(identifier_p)) {
 	}
 
 	void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
 	                      const std::string &indent, bool is_last) const override {
 		ParseResult::ToStringInternal(ss, visited, indent, is_last);
 		ss << ": " << identifier.GetIdentifierName() << "\n";
+	}
+};
+
+//! A single token consumed without interpreting it; carries its text for debugging only
+struct TokenParseResult : ParseResult {
+	static constexpr ParseResultType TYPE = ParseResultType::TOKEN;
+	string text;
+
+	TokenParseResult(string text_p, optional_idx offset, optional_idx length)
+	    : ParseResult(TYPE, offset, length), text(std::move(text_p)) {
+	}
+
+	void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
+	                      const std::string &indent, bool is_last) const override {
+		ParseResult::ToStringInternal(ss, visited, indent, is_last);
+		ss << ": " << text << "\n";
 	}
 };
 
@@ -185,8 +268,8 @@ struct KeywordParseResult : ParseResult {
 	static constexpr ParseResultType TYPE = ParseResultType::KEYWORD;
 	string keyword;
 
-	explicit KeywordParseResult(string keyword_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), keyword(std::move(keyword_p)) {
+	explicit KeywordParseResult(string keyword_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), keyword(std::move(keyword_p)) {
 	}
 
 	void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
@@ -200,12 +283,18 @@ struct ListParseResult : ParseResult {
 	static constexpr ParseResultType TYPE = ParseResultType::LIST;
 
 public:
-	explicit ListParseResult(vector<reference<ParseResult>> results_p, string name_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), children(std::move(results_p)) {
-		name = std::move(name_p);
+	explicit ListParseResult(unsafe_array_ptr<reference<ParseResult>> results_p,
+	                         optional_ptr<const Matcher> named_matcher, optional_idx offset)
+	    : ParseResult(TYPE, offset), children(results_p) {
+		if (named_matcher) {
+			SetNameFrom(*named_matcher);
+		}
+		for (auto &child : children) {
+			EncloseChild(child.get());
+		}
 	}
 
-	vector<reference<ParseResult>> GetChildren() const {
+	unsafe_array_ptr<reference<ParseResult>> GetChildren() const {
 		return children;
 	}
 
@@ -226,14 +315,14 @@ public:
 		ss << indent << (is_last ? "└─" : "├─");
 
 		if (visited.count(this)) {
-			ss << " List (" << name << ") [... already printed ...]\n";
+			ss << " List (" << Name() << ") [... already printed ...]\n";
 			return;
 		}
 		visited.insert(this);
 
 		ss << " " << ParseResultToString(type);
-		if (!name.empty()) {
-			ss << " (" << name << ")";
+		if (!Name().empty()) {
+			ss << " (" << Name() << ")";
 		}
 		ss << " [" << children.size() << " children]\n";
 
@@ -244,17 +333,20 @@ public:
 	}
 
 private:
-	vector<reference<ParseResult>> children;
+	unsafe_array_ptr<reference<ParseResult>> children;
 };
 
 struct RepeatParseResult : ParseResult {
 	static constexpr ParseResultType TYPE = ParseResultType::REPEAT;
 
-	explicit RepeatParseResult(vector<reference<ParseResult>> results_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), children(std::move(results_p)) {
+	explicit RepeatParseResult(unsafe_array_ptr<reference<ParseResult>> results_p, optional_idx offset)
+	    : ParseResult(TYPE, offset), children(results_p) {
+		for (auto &child : children) {
+			EncloseChild(child.get());
+		}
 	}
 
-	vector<reference<ParseResult>> GetChildren() const {
+	unsafe_array_ptr<reference<ParseResult>> GetChildren() const {
 		return children;
 	}
 
@@ -271,14 +363,14 @@ struct RepeatParseResult : ParseResult {
 		ss << indent << (is_last ? "└─" : "├─");
 
 		if (visited.count(this)) {
-			ss << " Repeat (" << name << ") [... already printed ...]\n";
+			ss << " Repeat (" << Name() << ") [... already printed ...]\n";
 			return;
 		}
 		visited.insert(this);
 
 		ss << " " << ParseResultToString(type);
-		if (!name.empty()) {
-			ss << " (" << name << ")";
+		if (!Name().empty()) {
+			ss << " (" << Name() << ")";
 		}
 		ss << " [" << children.size() << " children]\n";
 
@@ -289,7 +381,7 @@ struct RepeatParseResult : ParseResult {
 	}
 
 private:
-	vector<reference<ParseResult>> children;
+	unsafe_array_ptr<reference<ParseResult>> children;
 };
 
 struct OptionalParseResult : ParseResult {
@@ -299,7 +391,8 @@ struct OptionalParseResult : ParseResult {
 	}
 	explicit OptionalParseResult(optional_ptr<ParseResult> result_p, optional_idx offset)
 	    : ParseResult(TYPE, offset), optional_result(result_p) {
-		name = result_p->name;
+		SetNameFrom(*result_p);
+		EncloseChild(*result_p);
 	}
 
 	bool HasResult() const {
@@ -340,7 +433,8 @@ public:
 
 	explicit ChoiceParseResult(ParseResult &parse_result_p, idx_t selected_idx_p, optional_idx offset)
 	    : ParseResult(TYPE, offset), result(parse_result_p), selected_idx(selected_idx_p) {
-		name = parse_result_p.name;
+		SetNameFrom(parse_result_p);
+		EncloseChild(parse_result_p);
 	}
 
 	ParseResult &GetResult() {
@@ -363,12 +457,28 @@ private:
 	idx_t selected_idx;
 };
 
+//! Whether the parse result allocator has to keep a pointer to a node of exactly this type, to destroy it before the
+//! arena is dropped. Most node types only hold spans and pointers into the arena and can be left alone. This is a
+//! trait on the exact type rather than a member, so a subclass that adds an owning member does not inherit the opt-out.
+template <class RESULT>
+struct ParseResultNeedsDestructor : std::true_type {};
+template <>
+struct ParseResultNeedsDestructor<EndOfInputParseResult> : std::false_type {};
+template <>
+struct ParseResultNeedsDestructor<ListParseResult> : std::false_type {};
+template <>
+struct ParseResultNeedsDestructor<RepeatParseResult> : std::false_type {};
+template <>
+struct ParseResultNeedsDestructor<OptionalParseResult> : std::false_type {};
+template <>
+struct ParseResultNeedsDestructor<ChoiceParseResult> : std::false_type {};
+
 class NumberParseResult : public ParseResult {
 public:
 	static constexpr ParseResultType TYPE = ParseResultType::NUMBER;
 
-	explicit NumberParseResult(string number_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), number(std::move(number_p)) {
+	explicit NumberParseResult(string number_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), number(std::move(number_p)) {
 	}
 	string number;
 
@@ -383,40 +493,26 @@ class StringLiteralParseResult : public ParseResult {
 public:
 	static constexpr ParseResultType TYPE = ParseResultType::STRING;
 
-	explicit StringLiteralParseResult(string string_p, SpecialStringCharacter string_type_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), result(std::move(string_p)), string_type(string_type_p) {
+	explicit StringLiteralParseResult(string string_p, SpecialStringCharacter string_type_p, optional_idx offset,
+	                                  optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), result(std::move(string_p)), string_type(string_type_p) {
 	}
 
 	string GetRawString() const {
 		return result;
 	}
 
-	unique_ptr<ParsedExpression> ToExpression() {
+	virtual unique_ptr<ParsedExpression> ToExpression() {
 		switch (string_type) {
 		case SpecialStringCharacter::STANDARD:
-			return make_uniq<ConstantExpression>(Value(result));
+			return ConstantExpression::String(result);
 		case SpecialStringCharacter::NATIONAL_STRING:
-			return make_uniq<CastExpression>(LogicalType::VARCHAR, make_uniq<ConstantExpression>(Value(result)));
-		case SpecialStringCharacter::HEXADECIMAL_STRING: {
+			return make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::String(result));
+		case SpecialStringCharacter::HEXADECIMAL_STRING:
 			// result contains raw hex digits (e.g. "FF" for X'FF')
-			if (result.size() % 2 != 0) {
-				throw ParserException("Hex string literal must have an even number of hex digits");
-			}
-			// Build \xHH-escaped string that Blob::ToBlob (via Value::BLOB) expects
-			idx_t blob_len = result.size() / 2;
-			string escaped;
-			escaped.reserve(blob_len * 4);
-			for (idx_t i = 0; i < result.size(); i += 2) {
-				escaped += "\\x";
-				escaped += result[i];
-				escaped += result[i + 1];
-			}
-			return make_uniq<ConstantExpression>(Value::BLOB(escaped));
-		}
-		case SpecialStringCharacter::BIT_STRING: {
-			string bit_string = "b" + result;
-			return make_uniq<ConstantExpression>(Value(bit_string));
-		}
+			return ConstantExpression::Hex(result);
+		case SpecialStringCharacter::BIT_STRING:
+			return ConstantExpression::Bit(result);
 		case SpecialStringCharacter::ESCAPE_STRING:
 			string escaped_result;
 			escaped_result.reserve(result.size());
@@ -500,9 +596,9 @@ public:
 				    reason == UnicodeInvalidReason::BYTE_MISMATCH ? "byte mismatch" : "invalid unicode codepoint";
 				throw ParserException("Invalid UTF-8 in escape string literal at byte offset %d: %s", pos, reason_str);
 			}
-			return make_uniq<ConstantExpression>(Value(escaped_result));
+			return ConstantExpression::String(escaped_result);
 		}
-		return make_uniq<ConstantExpression>(Value(result));
+		return ConstantExpression::String(result);
 	}
 
 	string result;
@@ -528,8 +624,8 @@ class OperatorParseResult : public ParseResult {
 public:
 	static constexpr ParseResultType TYPE = ParseResultType::OPERATOR;
 
-	explicit OperatorParseResult(string operator_p, optional_idx offset)
-	    : ParseResult(TYPE, offset), operator_token(std::move(operator_p)) {
+	explicit OperatorParseResult(string operator_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), operator_token(std::move(operator_p)) {
 	}
 	string operator_token;
 

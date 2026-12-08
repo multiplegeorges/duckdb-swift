@@ -7,7 +7,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/function/table/range.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_file_handle.hpp"
-#include "duckdb/execution/operator/csv_scanner/csv_multi_file_info.hpp"
+#include "duckdb/execution/operator/csv_scanner/csv_schema_discovery.hpp"
 #include "duckdb/function/table/read_csv.hpp"
 
 namespace duckdb {
@@ -18,10 +18,6 @@ struct CSVSniffFunctionData : public TableFunctionData {
 	string path;
 	// The CSV reader options
 	CSVReaderOptions options;
-	// Return Types of CSV (If given by the user)
-	vector<LogicalType> return_types_csv;
-	// Column Names of CSV (If given by the user)
-	vector<string> names_csv;
 	// If we want to force the match of the sniffer types
 	bool force_match = true;
 };
@@ -37,7 +33,7 @@ static unique_ptr<GlobalTableFunctionState> CSVSniffInitGlobal(ClientContext &co
 }
 
 static unique_ptr<FunctionData> CSVSniffBind(ClientContext &context, TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types, vector<string> &names) {
+                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<CSVSniffFunctionData>();
 	if (input.inputs[0].IsNull()) {
 		throw BinderException("sniff_csv cannot take NULL as a file path parameter");
@@ -46,20 +42,23 @@ static unique_ptr<FunctionData> CSVSniffBind(ClientContext &context, TableFuncti
 	auto it = input.named_parameters.find("auto_detect");
 	if (it != input.named_parameters.end()) {
 		if (it->second.IsNull()) {
-			throw BinderException("\"%s\" expects a non-null boolean value (e.g. TRUE or 1)", it->first);
+			throw BinderException("%s expects a non-null boolean value (e.g. TRUE or 1)", it->first);
 		}
 		if (!it->second.GetValue<bool>()) {
 			throw InvalidInputException("sniff_csv function does not accept auto_detect variable set to false");
 		}
 		// otherwise remove it
-		input.named_parameters.erase("auto_detect");
+		input.named_parameters.erase(it);
 	}
 
 	// If we want to force the match of the sniffer
 	it = input.named_parameters.find("force_match");
 	if (it != input.named_parameters.end()) {
+		if (it->second.IsNull()) {
+			throw BinderException("%s expects a non-null boolean value (e.g. TRUE or 1)", it->first);
+		}
 		result->force_match = it->second.GetValue<bool>();
-		input.named_parameters.erase("force_match");
+		input.named_parameters.erase(it);
 	}
 	MultiFileOptions file_options;
 	result->options.FromNamedParameters(input.named_parameters, context, file_options);
@@ -82,7 +81,7 @@ static unique_ptr<FunctionData> CSVSniffBind(ClientContext &context, TableFuncti
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("Comment");
 	// 6. Skip Rows
-	return_types.emplace_back(LogicalType::UINTEGER);
+	return_types.emplace_back(LogicalType::UBIGINT);
 	names.emplace_back("SkipRows");
 	// 7. Has Header
 	return_types.emplace_back(LogicalType::BOOLEAN);
@@ -145,13 +144,6 @@ static void CSVSniffFunction(ClientContext &context, TableFunctionInput &data_p,
 	sniffer_options.file_path = files[0].path;
 
 	auto buffer_manager = CSVBufferManager::Open(context, sniffer_options, sniffer_options.file_path, false);
-	if (sniffer_options.name_list.empty()) {
-		sniffer_options.name_list = data.names_csv;
-	}
-
-	if (sniffer_options.sql_type_list.empty()) {
-		sniffer_options.sql_type_list = data.return_types_csv;
-	}
 	MultiFileOptions file_options;
 	CSVSniffer sniffer(sniffer_options, file_options, buffer_manager, CSVStateMachineCache::Get(context));
 	auto sniffer_result = sniffer.SniffCSV(data.force_match);
@@ -194,7 +186,8 @@ static void CSVSniffFunction(ClientContext &context, TableFunctionInput &data_p,
 	str_opt = sniffer_options.dialect_options.state_machine_options.comment.FormatValue();
 	output.data[4].Append(Value(str_opt));
 	// 6. Skip Rows
-	output.data[5].Append(Value::UINTEGER(NumericCast<uint32_t>(sniffer_options.dialect_options.skip_rows.GetValue())));
+	auto skip_rows = sniffer_options.dialect_options.skip_rows.GetValue();
+	output.data[5].Append(Value::UBIGINT(skip_rows));
 	// 7. Has Header
 	auto has_header = Value::BOOLEAN(sniffer_options.dialect_options.header.GetValue());
 	output.data[6].Append(has_header);
@@ -330,10 +323,13 @@ static void CSVSniffFunction(ClientContext &context, TableFunctionInput &data_p,
 }
 
 void CSVSnifferFunction::RegisterFunction(BuiltinFunctions &set) {
-	TableFunction csv_sniffer("sniff_csv", {LogicalType::VARCHAR}, CSVSniffFunction, CSVSniffBind, CSVSniffInitGlobal);
+	TableFunction csv_sniffer("sniff_csv", FunctionSignature().AddPositionalOnly("path", LogicalType::VARCHAR),
+	                          CSVSniffFunction, CSVSniffBind, CSVSniffInitGlobal);
 	// Accept same options as the actual csv reader
 	ReadCSVTableFunction::ReadCSVAddNamedParameters(csv_sniffer);
-	csv_sniffer.named_parameters["force_match"] = LogicalType::BOOLEAN;
+	MultiFileReader::AddParameters(csv_sniffer);
+	csv_sniffer.GetSignature().ExtendTypedKwargs(
+	    [](TypedKwargs &options) { options.Add("force_match", LogicalType::BOOLEAN); });
 	set.AddFunction(csv_sniffer);
 }
 } // namespace duckdb

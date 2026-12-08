@@ -16,13 +16,13 @@
 
 namespace duckdb {
 
-//! The filters in here are non-composite (only need a single column to be evaluated)
-//! Conditions like `A = 2 OR B = 4` are not pushed into a TableFilterSet.
 class TableFilterSet {
 public:
 	void PushFilter(ProjectionIndex col_idx, unique_ptr<TableFilter> filter);
+	void PushMultiColumnFilter(unique_ptr<TableFilter> filter);
 	bool HasFilters() const;
 	idx_t FilterCount() const;
+	bool HasMultiColumnFilters() const;
 	bool HasFilter(ProjectionIndex col_idx) const;
 	TableFilter &GetFilterByColumnIndexMutable(ProjectionIndex col_idx);
 	optional_ptr<TableFilter> TryGetFilterByColumnIndexMutable(ProjectionIndex col_idx);
@@ -31,6 +31,7 @@ public:
 	void SetFilterByColumnIndex(ProjectionIndex col_idx, unique_ptr<TableFilter> filter);
 	void RemoveFilterByColumnIndex(ProjectionIndex col_idx);
 	void ClearFilters();
+	const vector<unique_ptr<TableFilter>> &GetMultiColumnFilters() const;
 
 	bool Equals(TableFilterSet &other);
 	static bool Equals(TableFilterSet *left, TableFilterSet *right);
@@ -109,6 +110,7 @@ public:
 
 private:
 	map<ProjectionIndex, unique_ptr<TableFilter>> filters;
+	vector<unique_ptr<TableFilter>> multi_column_filters;
 };
 
 class DynamicTableFilterSet {
@@ -116,13 +118,24 @@ public:
 	void ClearFilters(const PhysicalOperator &op);
 	void PushFilter(const PhysicalOperator &op, ProjectionIndex column_index, unique_ptr<TableFilter> filter);
 
+	vector<shared_ptr<DynamicTableFilterSet>> AddDisjunction(ProjectionIndex column, idx_t alternative_count);
+	vector<reference<DynamicTableFilterSet>> GetDisjunctionFilters() const;
+
 	bool HasFilters() const;
 	unique_ptr<TableFilterSet> GetFinalTableFilters(const PhysicalTableScan &scan,
 	                                                optional_ptr<TableFilterSet> existing_filters) const;
 
 private:
+	unique_ptr<Expression> CopyColumnFilter(ProjectionIndex column) const;
+
+	struct FilterDisjunction {
+		ProjectionIndex column;
+		vector<shared_ptr<DynamicTableFilterSet>> alternatives;
+	};
+
 	mutable mutex lock;
 	reference_map_t<const PhysicalOperator, unique_ptr<TableFilterSet>> filters;
+	vector<FilterDisjunction> disjunctions;
 };
 
 } // namespace duckdb

@@ -62,27 +62,6 @@ static void ExtractParameters(LambdaExpression &expr, vector<Identifier> &column
 	D_ASSERT(!column_names.empty());
 }
 
-static bool IsDoubleArrowRHS(const ParsedExpression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
-		return false;
-	}
-	auto &func = expr.Cast<FunctionExpression>();
-	return func.IsOperator() && func.FunctionName() == "->>" && func.GetArguments().size() == 2;
-}
-
-static unique_ptr<ParsedExpression> RestructureArrowChain(LambdaExpression &expr) {
-	auto &rhs_func = expr.RightMutable()->Cast<FunctionExpression>();
-	auto inner_lambda = make_uniq<LambdaExpression>(
-	    std::move(expr.LeftMutable()), std::move(rhs_func.GetArgumentsMutable()[0].GetExpressionMutable()));
-	inner_lambda->GetLambdaSyntaxTypeMutable() = expr.GetLambdaSyntaxType();
-	vector<unique_ptr<ParsedExpression>> children;
-	children.push_back(std::move(inner_lambda));
-	children.push_back(std::move(rhs_func.GetArgumentsMutable()[1].GetExpressionMutable()));
-	auto restructured = make_uniq<FunctionExpression>("->>", std::move(children));
-	restructured->IsOperatorMutable() = true;
-	return std::move(restructured);
-}
-
 BindResult ExpressionBinder::BindExpression(LambdaExpression &expr, idx_t depth,
                                             const vector<LogicalType> &function_child_types,
                                             optional_ptr<bind_lambda_function_t> bind_lambda_function,
@@ -92,13 +71,6 @@ BindResult ExpressionBinder::BindExpression(LambdaExpression &expr, idx_t depth,
 	}
 
 	if (!bind_lambda_function) {
-		// The PEG parser produces A -> (B ->> C) where the standard parser left-associates to (A -> B) ->> C.
-		// Restructure to match standard behavior before binding.
-		if (IsDoubleArrowRHS(expr.Right())) {
-			unique_ptr<ParsedExpression> restructured = RestructureArrowChain(expr);
-			return BindExpression(restructured, depth);
-		}
-
 		// This is not a lambda expression, but the JSON arrow operator.
 		// Remember the original expression in case of a binding error.
 		if (!expr.CopiedExprMutable()) {
@@ -157,8 +129,10 @@ BindResult ExpressionBinder::BindExpression(LambdaExpression &expr, idx_t depth,
 		result.error.Throw();
 	}
 
-	return BindResult(make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA,
-	                                                   std::move(result.expression), column_names.size()));
+	auto bound_lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA,
+	                                                     std::move(result.expression), column_names.size());
+	bound_lambda->SetParameterNames(std::move(column_names));
+	return BindResult(std::move(bound_lambda));
 }
 
 void ExpressionBinder::TransformCapturedLambdaColumn(unique_ptr<Expression> &original,
@@ -222,8 +196,11 @@ void ExpressionBinder::CaptureLambdaColumns(BoundLambdaExpression &bound_lambda_
 		throw BinderException("subqueries in lambda expressions are not supported");
 	}
 
-	// these are bound depth-first
-	D_ASSERT(expr->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA);
+	// lambdas are bound depth-first, so an inner lambda has already had its own columns captured by the
+	// time we get here - its captures are children of the function it belongs to, which we do visit
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return;
+	}
 
 	// we do not need to replace anything, as these will be constant in the lambda expression
 	// when executed by the expression executor

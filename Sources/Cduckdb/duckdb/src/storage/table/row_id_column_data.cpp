@@ -12,10 +12,12 @@ RowIdColumnData::RowIdColumnData(BlockManager &block_manager, DataTableInfo &inf
 }
 
 idx_t RowIdColumnData::GetRowStart(ColumnScanState &state) {
-	return state.parent->row_group->GetRowStart();
+	return state.parent->GetRowGroup()->GetRowStart();
 }
 
-FilterPropagateResult RowIdColumnData::CheckZonemap(ColumnScanState &state, TableFilter &filter) {
+FilterPropagateResult RowIdColumnData::CheckZonemap(ColumnScanState &state, TableFilter &filter,
+                                                    optional_ptr<SegmentNode<ColumnSegment>> &checked_segment) {
+	checked_segment = nullptr;
 	auto row_start = GetRowStart(state);
 	return RowGroup::CheckRowIdFilter(filter, row_start, row_start + count);
 }
@@ -94,8 +96,8 @@ void RowIdColumnData::Filter(TransactionData transaction, idx_t vector_index, Co
 		return;
 	}
 
-	// Now apply the filter
-	ColumnSegment::FilterSelection(sel, result, filter_state, count, count);
+	// the selection indexes the whole vector, so the filter needs max_count as its scan count
+	ColumnSegment::FilterSelection(sel, result, filter_state, max_count, count);
 }
 
 void RowIdColumnData::Select(TransactionData transaction, idx_t vector_index, ColumnScanState &state, Vector &result,

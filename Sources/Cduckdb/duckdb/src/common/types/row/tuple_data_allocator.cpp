@@ -1,6 +1,5 @@
 #include "duckdb/common/types/row/tuple_data_allocator.hpp"
 
-#include "duckdb/common/fast_mem.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/types/row/tuple_data_segment.hpp"
 #include "duckdb/common/types/row/tuple_data_states.hpp"
@@ -61,6 +60,7 @@ void TupleDataAllocator::Reset() {
 	SetDestroyBufferUponUnpin();
 	row_blocks.clear();
 	heap_blocks.clear();
+	block_allocation_size = 0;
 }
 
 void TupleDataAllocator::DestroyRowBlocks(const idx_t row_block_begin, const idx_t row_block_end) {
@@ -118,6 +118,10 @@ idx_t TupleDataAllocator::RowBlockCount() const {
 
 idx_t TupleDataAllocator::HeapBlockCount() const {
 	return heap_blocks.size();
+}
+
+idx_t TupleDataAllocator::GetBlockAllocationSize() const {
+	return block_allocation_size;
 }
 
 void TupleDataAllocator::SetPartitionIndex(const idx_t index) {
@@ -209,8 +213,7 @@ void TupleDataAllocator::Build(TupleDataSegment &segment, TupleDataPinState &pin
 					const auto aggr_offset = layout.GetOffsets()[layout.ColumnCount() + aggr_idx];
 					auto &aggr_fun = layout.GetAggregates()[aggr_idx];
 					for (idx_t i = 0; i < next; i++) {
-						duckdb::FastMemset(base_row_ptr + i * layout.GetRowWidth() + aggr_offset, '\0',
-						                   aggr_fun.payload_size);
+						memset(base_row_ptr + i * layout.GetRowWidth() + aggr_offset, '\0', aggr_fun.payload_size);
 					}
 				}
 			}
@@ -382,22 +385,13 @@ void TemplatedSortKeySetPayload(const data_ptr_t row_locations[], const idx_t of
 void SortKeySetPayload(const data_ptr_t row_locations[], const idx_t offset, const idx_t count,
                        const SortKeyPayloadState &sort_key_payload_state) {
 	switch (sort_key_payload_state.sort_key_type) {
-	case SortKeyType::PAYLOAD_FIXED_16:
-		TemplatedSortKeySetPayload<SortKeyType::PAYLOAD_FIXED_16>(row_locations, offset, count,
-		                                                          sort_key_payload_state.sort_key_chunk_state);
+#define DUCKDB_SORT_KEY_CASE(SORT_KEY_TYPE)                                                                            \
+	case SortKeyType::SORT_KEY_TYPE:                                                                                   \
+		TemplatedSortKeySetPayload<SortKeyType::SORT_KEY_TYPE>(row_locations, offset, count,                           \
+		                                                       sort_key_payload_state.sort_key_chunk_state);           \
 		break;
-	case SortKeyType::PAYLOAD_FIXED_24:
-		TemplatedSortKeySetPayload<SortKeyType::PAYLOAD_FIXED_24>(row_locations, offset, count,
-		                                                          sort_key_payload_state.sort_key_chunk_state);
-		break;
-	case SortKeyType::PAYLOAD_FIXED_32:
-		TemplatedSortKeySetPayload<SortKeyType::PAYLOAD_FIXED_32>(row_locations, offset, count,
-		                                                          sort_key_payload_state.sort_key_chunk_state);
-		break;
-	case SortKeyType::PAYLOAD_VARIABLE_32:
-		TemplatedSortKeySetPayload<SortKeyType::PAYLOAD_VARIABLE_32>(row_locations, offset, count,
-		                                                             sort_key_payload_state.sort_key_chunk_state);
-		break;
+		DUCKDB_FOR_EACH_PAYLOAD_SORT_KEY_TYPE(DUCKDB_SORT_KEY_CASE)
+#undef DUCKDB_SORT_KEY_CASE
 	default:
 		throw NotImplementedException("SortKeySetPayload for %s",
 		                              EnumUtil::ToString(sort_key_payload_state.sort_key_type));
@@ -444,22 +438,25 @@ void TupleDataAllocator::InitializeChunkStateInternal(TupleDataPinState &pin_sta
 			continue;
 		}
 
-		// Check if heap block has changed - re-compute the pointers within each row if so
+		// Check if heap block has changed - re-compute the pointers within each row if so. Independent scans may read
+		// the same chunk concurrently, so the comparison and the update of the stored pointer are both done under the
+		// part lock, and this scan uses the pointer it pinned rather than re-reading the stored one
+		data_ptr_t base_heap_ptr;
 		if (recompute && pin_state.properties != TupleDataPinProperties::ALREADY_PINNED) {
-			const auto new_base_heap_ptr = GetBaseHeapPointer(pin_state, part);
-			if (part.base_heap_ptr != new_base_heap_ptr) {
-				lock_guard<mutex> guard(part.lock);
-				const auto old_base_heap_ptr = part.base_heap_ptr;
-				if (old_base_heap_ptr != new_base_heap_ptr) {
-					Vector old_heap_ptrs(Value::POINTER(CastPointerToValue(old_base_heap_ptr + part.heap_block_offset)),
-					                     count_t(next));
-					Vector new_heap_ptrs(Value::POINTER(CastPointerToValue(new_base_heap_ptr + part.heap_block_offset)),
-					                     count_t(next));
-					RecomputeHeapPointers(old_heap_ptrs, *ConstantVector::ZeroSelectionVector(), row_locations,
-					                      new_heap_ptrs, offset, next, layout, 0);
-					part.base_heap_ptr = new_base_heap_ptr;
-				}
+			base_heap_ptr = GetBaseHeapPointer(pin_state, part);
+			lock_guard<mutex> guard(part.lock);
+			const auto old_base_heap_ptr = part.base_heap_ptr;
+			if (old_base_heap_ptr != base_heap_ptr) {
+				Vector old_heap_ptrs(Value::POINTER(CastPointerToValue(old_base_heap_ptr + part.heap_block_offset)),
+				                     count_t(next));
+				Vector new_heap_ptrs(Value::POINTER(CastPointerToValue(base_heap_ptr + part.heap_block_offset)),
+				                     count_t(next));
+				RecomputeHeapPointers(old_heap_ptrs, *ConstantVector::ZeroSelectionVector(), row_locations,
+				                      new_heap_ptrs, offset, next, layout, 0);
+				part.base_heap_ptr = base_heap_ptr;
 			}
+		} else {
+			base_heap_ptr = part.base_heap_ptr;
 		}
 
 		if (init_heap_sizes) {
@@ -468,7 +465,7 @@ void TupleDataAllocator::InitializeChunkStateInternal(TupleDataPinState &pin_sta
 
 		if (init_heap_pointers) {
 			// Set the pointers where the heap data will be written (if needed)
-			heap_locations[offset] = part.base_heap_ptr + part.heap_block_offset;
+			heap_locations[offset] = base_heap_ptr + part.heap_block_offset;
 			for (idx_t i = 1; i < next; i++) {
 				auto idx = offset + i;
 				heap_locations[idx] = heap_locations[idx - 1] + heap_sizes[idx - 1];
@@ -780,6 +777,7 @@ void TupleDataAllocator::ReleaseOrStoreHandlesInternal(TupleDataSegment &segment
 				// Prevent it from being added to the eviction queue
 				blocks[block_id].handle->GetMemory().SetDestroyBufferUpon(DestroyBufferUpon::UNPIN);
 				// Destroy
+				block_allocation_size -= blocks[block_id].handle->GetMemory().GetMemoryUsage();
 				blocks[block_id].handle.reset();
 				break;
 			default:
@@ -802,6 +800,7 @@ void TupleDataAllocator::CreateRowBlock(TupleDataSegment &segment, TupleDataPinS
 	}
 	auto block_index = NumericCast<uint32_t>(row_blocks.size());
 	row_blocks.emplace_back(std::move(block_handle), block_size);
+	block_allocation_size += row_blocks.back().handle->GetMemory().GetMemoryUsage();
 	segment.pinned_row_handles.resize(row_blocks.size());
 	pin_state.row_handles.emplace(block_index, std::move(buffer_handle));
 }
@@ -814,6 +813,7 @@ void TupleDataAllocator::CreateHeapBlock(TupleDataSegment &segment, TupleDataPin
 	}
 	auto block_index = NumericCast<uint32_t>(heap_blocks.size());
 	heap_blocks.emplace_back(std::move(block_handle), size);
+	block_allocation_size += heap_blocks.back().handle->GetMemory().GetMemoryUsage();
 	segment.pinned_heap_handles.resize(heap_blocks.size());
 	pin_state.heap_handles.emplace(block_index, std::move(buffer_handle));
 }

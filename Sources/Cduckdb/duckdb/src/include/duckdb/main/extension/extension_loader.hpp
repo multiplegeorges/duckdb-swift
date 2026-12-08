@@ -27,6 +27,7 @@ struct CreateCollationInfo;
 struct CreateAggregateFunctionInfo;
 struct CreateScalarFunctionInfo;
 struct CreateTableFunctionInfo;
+struct CreatePragmaFunctionInfo;
 struct CreateWindowFunctionInfo;
 
 struct ExtensionLoaderInfo {
@@ -92,6 +93,7 @@ public:
 
 	//! Register a new pragma function set - throw an exception if the function already exists
 	DUCKDB_API void RegisterFunction(PragmaFunctionSet function);
+	DUCKDB_API void RegisterFunction(CreatePragmaFunctionInfo info);
 
 	//! Register a CreateSecretFunction
 	DUCKDB_API void RegisterFunction(CreateSecretFunction function);
@@ -121,6 +123,8 @@ public:
 	//! Registers a new type
 	DUCKDB_API void RegisterType(string type_name, LogicalType type,
 	                             bind_logical_type_function_t bind_function = nullptr);
+	//! Registers a new type together with the constructors that bind its type modifiers
+	DUCKDB_API void RegisterType(string type_name, LogicalType type, TypeConstructorSet constructors);
 
 	//! Registers a new secret type
 	DUCKDB_API void RegisterSecretType(SecretType secret_type);
@@ -134,10 +138,13 @@ public:
 	//! Registers a rule for combining two types in implicit type resolution (LogicalType::TryGetMaxLogicalType)
 	DUCKDB_API void RegisterCombineTypesRule(CombineTypesRule rule);
 
-	//! Registers a custom metric so it appears in duckdb_available_metrics.
+	//! Registers a custom metric so it appears in duckdb_available_metrics, and so QueryProfiler::SetMetric accepts it.
+	//! The profiler's own metrics cannot be registered.
 	DUCKDB_API void RegisterMetric(MetricInfo info);
 
 private:
+	void RegisterType(CreateTypeInfo &info);
+
 	void FinalizeLoad();
 
 private:

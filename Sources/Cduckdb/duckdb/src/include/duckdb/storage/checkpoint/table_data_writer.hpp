@@ -34,6 +34,7 @@ public:
 
 	virtual void WriteUnchangedTable(MetaBlockPointer pointer, const vector<MetaBlockPointer> &metadata_pointers,
 	                                 idx_t total_rows, idx_t next_row_id) = 0;
+	//! global_stats is empty when reusing existing table metadata.
 	virtual void FinalizeTable(const TableStatistics &global_stats, DataTableInfo &info, RowGroupCollection &collection,
 	                           Serializer &serializer) = 0;
 	virtual unique_ptr<RowGroupWriter> GetRowGroupWriter(RowGroup &row_group) = 0;
@@ -42,6 +43,10 @@ public:
 	virtual CheckpointOptions GetCheckpointOptions() const = 0;
 	virtual void FlushPartialBlocks() = 0;
 	virtual MetadataManager &GetMetadataManager() = 0;
+	//! Whether this is a SingleFileTableDataWriter
+	virtual bool IsSingleFileWriter() const {
+		return false;
+	}
 	optional_idx GetRowGroupCount() {
 		return row_group_count;
 	}
@@ -99,6 +104,9 @@ public:
 	CheckpointOptions GetCheckpointOptions() const override;
 	void FlushPartialBlocks() override;
 	MetadataManager &GetMetadataManager() override;
+	bool IsSingleFileWriter() const override {
+		return true;
+	}
 
 private:
 	SingleFileCheckpointWriter &checkpoint_manager;

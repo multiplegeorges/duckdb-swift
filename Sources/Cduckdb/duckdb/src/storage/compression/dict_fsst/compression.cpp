@@ -1,8 +1,9 @@
 #include "duckdb/storage/compression/dict_fsst/compression.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "fsst.h"
+
 #include "duckdb/common/fsst.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/storage/compression/dict_fsst/analyze.hpp"
+#include "fsst.h"
 
 #if defined(__MVS__) && !defined(alloca)
 #define alloca __builtin_alloca
@@ -31,7 +32,6 @@ DictFSSTCompressionState::~DictFSSTCompressionState() {
 	}
 }
 
-static constexpr uint16_t FSST_SYMBOL_TABLE_SIZE = sizeof(duckdb_fsst_decoder_t);
 static constexpr idx_t DICTIONARY_ENCODE_THRESHOLD = 4096;
 
 static inline bool IsEncoded(DictionaryAppendState state) {
@@ -54,6 +54,9 @@ static DictFSSTMode ConvertToMode(DictionaryAppendState &state) {
 
 idx_t DictFSSTCompressionState::Finalize() {
 	const bool is_fsst_encoded = IsEncoded(append_state);
+	if (is_fsst_encoded) {
+		D_ASSERT(analyze->disable_fsst == false);
+	}
 
 // calculate sizes
 #ifdef DEBUG
@@ -99,6 +102,14 @@ idx_t DictFSSTCompressionState::Finalize() {
 	auto symbol_table_dest = AlignValue<idx_t>(dictionary_dest + dictionary_offset);
 	auto string_lengths_dest = AlignValue<idx_t>(symbol_table_dest + symbol_table_size);
 	auto dictionary_indices_dest = AlignValue<idx_t>(string_lengths_dest + string_lengths_space);
+
+	auto clear_gap = [&](idx_t start, idx_t end) {
+		memset(base_ptr + start, 0, end - start);
+	};
+	clear_gap(0, dictionary_dest);
+	clear_gap(dictionary_dest + dictionary_offset, symbol_table_dest);
+	clear_gap(symbol_table_dest + symbol_table_size, string_lengths_dest);
+	clear_gap(string_lengths_dest + string_lengths_space, dictionary_indices_dest);
 
 	header_ptr->mode = ConvertToMode(append_state);
 	header_ptr->symbol_table_size = NumericCast<uint32_t>(symbol_table_size);
@@ -240,7 +251,8 @@ void DictFSSTCompressionState::FlushEncodingBuffer() {
 void DictFSSTCompressionState::CreateEmptySegment() {
 	CreateAndPinNewSegment();
 
-	append_state = DictionaryAppendState::REGULAR;
+	// If analysis determined that FSST cannot be used, skip the decision phase.
+	append_state = analyze->disable_fsst ? DictionaryAppendState::NOT_ENCODED : DictionaryAppendState::REGULAR;
 	string_lengths_width = 0;
 	real_string_lengths_width = 0;
 	dictionary_indices_width = 0;
@@ -329,7 +341,7 @@ static inline bool AddLookup(DictFSSTCompressionState &state, idx_t lookup, cons
 
 	idx_t available_space = state.info.GetBlockSize();
 	if (APPEND_STATE == DictionaryAppendState::REGULAR) {
-		available_space -= FSST_SYMBOL_TABLE_SIZE;
+		available_space -= DictFSSTCompression::FSST_SYMBOL_TABLE_SIZE;
 	}
 	if (required_space > available_space) {
 		if (fail_on_no_space) {
@@ -412,7 +424,7 @@ static inline bool AddToDictionary(DictFSSTCompressionState &state, const string
 
 	idx_t available_space = state.info.GetBlockSize();
 	if (APPEND_STATE == DictionaryAppendState::REGULAR) {
-		available_space -= FSST_SYMBOL_TABLE_SIZE;
+		available_space -= DictFSSTCompression::FSST_SYMBOL_TABLE_SIZE;
 	}
 	if (required_space > available_space) {
 		if (fail_on_no_space) {
@@ -581,7 +593,8 @@ DictFSSTCompressResult DictFSSTCompressionState::CompressInternal(UnifiedVectorF
 		vector<unsigned char> decompress_buffer;
 		if (verify_compression) {
 			temp_decoder = &temp_decoder_storage;
-			duckdb_fsst_import(&temp_decoder_storage, fsst_serialized_symbol_table.get());
+			duckdb_fsst_import(&temp_decoder_storage, fsst_serialized_symbol_table.get(),
+			                   sizeof(duckdb_fsst_decoder_t));
 		}
 
 		if (encoded_input.data.empty()) {
@@ -781,7 +794,8 @@ DictionaryAppendState DictFSSTCompressionState::TryEncode() {
 
 #ifdef DEBUG
 	auto temp_decoder = alloca(sizeof(duckdb_fsst_decoder_t));
-	duckdb_fsst_import((duckdb_fsst_decoder_t *)temp_decoder, fsst_serialized_symbol_table.get());
+	duckdb_fsst_import((duckdb_fsst_decoder_t *)temp_decoder, fsst_serialized_symbol_table.get(),
+	                   sizeof(duckdb_fsst_decoder_t));
 
 	vector<unsigned char> decompress_buffer;
 #endif

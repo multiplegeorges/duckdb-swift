@@ -20,21 +20,23 @@ public:
 public:
 	ListColumnReader(const ParquetReader &reader, const ParquetColumnSchema &schema,
 	                 unique_ptr<ColumnReader> child_column_reader_p);
+	ColumnReader &GetChildReader();
 
 	idx_t Read(ColumnReaderInput &input, Vector &result) override;
 
 	void ApplyPendingSkips(data_ptr_t define_out, data_ptr_t repeat_out) override;
 
-	void InitializeRead(idx_t row_group_idx_p, const vector<ColumnChunk> &columns, TProtocol &protocol_p) override {
-		child_column_reader->InitializeRead(row_group_idx_p, columns, protocol_p);
+	void InitializeRead(idx_t row_group_idx_p, idx_t row_group_num_rows, const vector<ColumnChunk> &columns,
+	                    TProtocol &protocol_p) override {
+		child_column_reader->InitializeRead(row_group_idx_p, row_group_num_rows, columns, protocol_p);
 	}
 
 	idx_t GroupRowsAvailable() override {
 		return child_column_reader->GroupRowsAvailable() + overflow_child_count;
 	}
 
-	uint64_t TotalCompressedSize() override {
-		return child_column_reader->TotalCompressedSize();
+	void GatherColumnChunks(unordered_set<idx_t> &column_chunks) override {
+		child_column_reader->GatherColumnChunks(column_chunks);
 	}
 
 	void RegisterPrefetch(ThriftFileTransport &transport, bool allow_merge) override {

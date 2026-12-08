@@ -1,7 +1,9 @@
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/parallel/executor_task.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/execution/physical_table_scan_enum.hpp"
 #include "duckdb/logging/log_type.hpp"
@@ -151,6 +153,72 @@ void AsyncResult::ExecuteTasksSynchronously() {
 	result_type = AsyncResultType::HAVE_MORE_OUTPUT;
 }
 
+//! Runs one AsyncTask as a task of a TaskExecutor
+class ExecutorAsyncTask : public BaseExecutorTask {
+public:
+	ExecutorAsyncTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p)
+	    : BaseExecutorTask(executor), task(std::move(task_p)) {
+	}
+
+	void ExecuteTask() override {
+		task->Execute();
+	}
+
+	string TaskType() const override {
+		return "ExecutorAsyncTask";
+	}
+
+private:
+	unique_ptr<AsyncTask> task;
+};
+
+void AsyncResult::ExecuteTasksSynchronously(ClientContext &context) {
+	if (result_type != AsyncResultType::BLOCKED) {
+		throw InternalException("AsyncResult::ExecuteTasksSynchronously called on non BLOCKED AsyncResult");
+	}
+	if (async_tasks.empty()) {
+		throw InternalException("AsyncResult::ExecuteTasksSynchronously called with no available tasks");
+	}
+	if (async_tasks.size() == 1) {
+		async_tasks[0]->Execute();
+	} else {
+		// the tasks are independent (they run concurrently when scheduled on the pool): run them side by side
+		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "SYNCHRONOUS_" + EnumUtil::ToString(pool_type),
+		           async_tasks.size());
+		TaskExecutor executor(context, pool_type);
+		for (auto &async_task : async_tasks) {
+			executor.ScheduleTask(make_uniq<ExecutorAsyncTask>(executor, std::move(async_task)));
+		}
+		executor.WorkOnTasks();
+	}
+	async_tasks.clear();
+	result_type = AsyncResultType::HAVE_MORE_OUTPUT;
+}
+
+AsyncResult AsyncResult::FromTasks(vector<unique_ptr<AsyncTask>> &&tasks, TaskSchedulerType pool_type) {
+	if (tasks.empty()) {
+		return AsyncResult(SourceResultType::HAVE_MORE_OUTPUT);
+	}
+	return AsyncResult(std::move(tasks), pool_type);
+}
+
+AsyncResult AsyncResult::FromChunk(const DataChunk &chunk) {
+	return AsyncResult(chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT);
+}
+
+SourceResultType AsyncResult::GetSourceResultType(AsyncResultType type, idx_t chunk_size) {
+	switch (type) {
+	case AsyncResultType::IMPLICIT:
+		return chunk_size > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+	case AsyncResultType::HAVE_MORE_OUTPUT:
+		return SourceResultType::HAVE_MORE_OUTPUT;
+	case AsyncResultType::FINISHED:
+		return SourceResultType::FINISHED;
+	default:
+		throw InternalException("Unexpected AsyncResultType %s in GetSourceResultType", EnumUtil::ToChars(type));
+	}
+}
+
 AsyncResultType AsyncResult::GetAsyncResultType(SourceResultType s) {
 	switch (s) {
 	case SourceResultType::HAVE_MORE_OUTPUT:
@@ -184,7 +252,7 @@ vector<unique_ptr<AsyncTask>> &&AsyncResult::ExtractAsyncTasks() {
 }
 
 #ifdef DUCKDB_DEBUG_ASYNC_SINK_SOURCE
-vector<unique_ptr<AsyncTask>> AsyncResult::GenerateTestTasks() {
+bool AsyncResult::TryGenerateTestResult(AsyncResult &result) {
 	vector<unique_ptr<AsyncTask>> tasks;
 	auto random_number = rand() % 16;
 	switch (random_number) {
@@ -204,7 +272,11 @@ vector<unique_ptr<AsyncTask>> AsyncResult::GenerateTestTasks() {
 	default:
 		break;
 	}
-	return tasks;
+	if (tasks.empty()) {
+		return false;
+	}
+	result = AsyncResult(std::move(tasks));
+	return true;
 }
 #endif
 

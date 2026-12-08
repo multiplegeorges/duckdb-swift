@@ -5,6 +5,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/row_id_deduplicator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -29,15 +30,16 @@ PhysicalUpdate::PhysicalUpdate(PhysicalPlan &physical_plan, vector<LogicalType> 
       return_chunk(return_chunk), capture_old_rows(capture_old_rows), old_row_columns(std::move(old_row_columns)),
       index_update(false) {
 	auto &indexes = table.GetDataTableInfo().get()->GetIndexes();
-	auto index_columns = indexes.GetRequiredColumns();
+	auto index_columns = indexes.GetIndexedColumns();
 
 	unordered_set<column_t> update_columns;
+	update_columns.reserve(this->columns.size());
 	for (const auto col : this->columns) {
 		update_columns.insert(col.index);
 	}
 
 	for (const auto &col : table.Columns()) {
-		if (index_columns.find(col.Logical().index) == index_columns.end()) {
+		if (index_columns.find(col.Physical().index) == index_columns.end()) {
 			continue;
 		}
 		if (update_columns.find(col.Physical().index) == update_columns.end()) {
@@ -53,13 +55,17 @@ PhysicalUpdate::PhysicalUpdate(PhysicalPlan &physical_plan, vector<LogicalType> 
 //===--------------------------------------------------------------------===//
 class UpdateGlobalState : public GlobalSinkState {
 public:
-	explicit UpdateGlobalState(ClientContext &context, const vector<LogicalType> &return_types)
+	explicit UpdateGlobalState(ClientContext &context, const vector<LogicalType> &return_types,
+	                           bool update_is_del_and_insert)
 	    : updated_count(0), return_collection(context, return_types) {
+		if (update_is_del_and_insert) {
+			updated_rows = make_uniq<RowIdDeduplicator>(context, vector<LogicalType> {LogicalType::ROW_TYPE});
+		}
 	}
 
 	mutex lock;
 	atomic<idx_t> updated_count;
-	unordered_set<row_t> updated_rows;
+	unique_ptr<RowIdDeduplicator> updated_rows;
 	ColumnDataCollection return_collection;
 };
 
@@ -193,17 +199,9 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 	// This is required since we might see the same row_id multiple times, e.g.,
 	// during an UPDATE containing joins.
 	SelectionVector sel(update_chunk.size());
-	idx_t update_count = 0;
-	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
-
 	lock_guard<mutex> glock(g_state.lock);
-	for (idx_t i = 0; i < update_chunk.size(); i++) {
-		auto row_id = row_id_data[i];
-		const auto is_new = g_state.updated_rows.insert(row_id).second;
-		if (is_new) {
-			sel.set_index(update_count++, i);
-		}
-	}
+	D_ASSERT(g_state.updated_rows);
+	auto update_count = g_state.updated_rows->Register(row_ids, update_chunk.size(), sel);
 
 	// The update chunk now contains exactly those rows that we are deleting.
 	Vector del_row_ids(Vector::Ref(row_ids));
@@ -221,9 +219,12 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 		for (idx_t i = 0; i < table.ColumnCount(); i++) {
 			column_ids.emplace_back(i);
 		};
-		// We need to fetch the previous index keys to add them to the delete index.
+		// Fetch the previous index keys for exactly the rows we delete. Use the deduplicated row-ids
+		// (del_row_ids) so Fetch, Delete, and LocalAppend all operate on the same rows; flatten first because
+		// deduplication slices del_row_ids into a dictionary vector, which Fetch cannot read.
+		del_row_ids.Flatten();
 		auto fetch_state = ColumnFetchState();
-		table.Fetch(transaction, delete_chunk, column_ids, row_ids, update_count, fetch_state);
+		table.Fetch(transaction, delete_chunk, column_ids, del_row_ids, update_count, fetch_state);
 	}
 
 	auto &delete_state = l_state.GetDeleteState(table, tableref, context.client);
@@ -252,7 +253,7 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 }
 
 unique_ptr<GlobalSinkState> PhysicalUpdate::GetGlobalSinkState(ClientContext &context) const {
-	return make_uniq<UpdateGlobalState>(context, GetTypes());
+	return make_uniq<UpdateGlobalState>(context, GetTypes(), update_is_del_and_insert);
 }
 
 unique_ptr<LocalSinkState> PhysicalUpdate::GetLocalSinkState(ExecutionContext &context) const {
@@ -272,19 +273,30 @@ SinkCombineResultType PhysicalUpdate::Combine(ExecutionContext &context, Operato
 //===--------------------------------------------------------------------===//
 class UpdateSourceState : public GlobalSourceState {
 public:
-	explicit UpdateSourceState(const PhysicalUpdate &op) {
+	explicit UpdateSourceState(const PhysicalUpdate &op) : total_rows(1), rows_scanned(0) {
 		if (op.return_chunk) {
 			D_ASSERT(op.sink_state);
 			auto &g = op.sink_state->Cast<UpdateGlobalState>();
 			g.return_collection.InitializeScan(scan_state);
+			total_rows = g.return_collection.Count();
 		}
 	}
 
 	ColumnDataScanState scan_state;
+	idx_t total_rows;
+	atomic<idx_t> rows_scanned;
 };
 
 unique_ptr<GlobalSourceState> PhysicalUpdate::GetGlobalSourceState(ClientContext &context) const {
 	return make_uniq<UpdateSourceState>(*this);
+}
+
+ProgressData PhysicalUpdate::GetProgress(ClientContext &context, GlobalSourceState &gstate) const {
+	auto &state = gstate.Cast<UpdateSourceState>();
+	ProgressData progress;
+	progress.total = double(MaxValue<idx_t>(state.total_rows, 1));
+	progress.done = state.total_rows == 0 ? 1.0 : double(state.rows_scanned.load(std::memory_order_relaxed));
+	return progress;
 }
 
 SourceResultType PhysicalUpdate::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
@@ -293,10 +305,12 @@ SourceResultType PhysicalUpdate::GetDataInternal(ExecutionContext &context, Data
 	auto &g = sink_state->Cast<UpdateGlobalState>();
 	if (!return_chunk) {
 		chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(g.updated_count.load())));
+		state.rows_scanned.store(1, std::memory_order_relaxed);
 		return SourceResultType::FINISHED;
 	}
 
 	g.return_collection.Scan(state.scan_state, chunk);
+	state.rows_scanned.fetch_add(chunk.size(), std::memory_order_relaxed);
 
 	return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
 }
