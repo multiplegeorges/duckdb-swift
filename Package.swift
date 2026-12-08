@@ -13,9 +13,17 @@ let package = Package(
       name: "DuckDB",
       dependencies: ["Cduckdb"]
     ),
+    // Loupe: the Vortex extension's Rust static library, built against this tree
+    // (see Vortex/README.md). Local until it is published.
+    .binaryTarget(
+      name: "VortexDuckDB",
+      path: "Vortex/VortexDuckDB.xcframework"
+    ),
     .target(
       name: "Cduckdb",
+      dependencies: ["VortexDuckDB"],
       sources: [
+        "duckdb/extension/vortex/vortex_static_extension.cpp",
         "duckdb/ub_src_catalog.cpp",
         "duckdb/ub_src_catalog_catalog_entry.cpp",
         "duckdb/ub_src_catalog_catalog_entry_dependency.cpp",
@@ -480,7 +488,16 @@ let package = Package(
         .define("DUCKDB_EXTENSION_JSON_LINKED"),
         .define("DUCKDB_BUILD_LIBRARY"),
         // the generated loader hides duckdb_register_static_extensions by default; Database.swift calls it
-        .define("DUCKDB_STATIC_EXTENSION_LOADER_API", to: "")
+        .define("DUCKDB_STATIC_EXTENSION_LOADER_API", to: ""),
+        // DuckDB's release D_ASSERT is plain assert, which only NDEBUG compiles away;
+        // without it 2.0.1 does not build (an assert names a debug-only local).
+        .define("NDEBUG", .when(configuration: .release))
+      ],
+      linkerSettings: [
+        // what the Vortex Rust library calls on macOS (TLS roots, proxies)
+        .linkedFramework("Security"),
+        .linkedFramework("CoreFoundation"),
+        .linkedFramework("SystemConfiguration"),
       ]
     ),
     .testTarget(

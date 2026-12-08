@@ -38,6 +38,7 @@ public typealias DBInt = UInt64
 /// package's objects are archived before they are linked, so the package calls the loader itself instead.
 private let registeredStaticExtensions: Void = {
   _ = duckdb_register_static_extensions()
+  _ = duckdb_register_vortex_extension()
 }()
 
 /// An object representing a DuckDB database
