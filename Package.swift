@@ -14,10 +14,11 @@ let package = Package(
       dependencies: ["Cduckdb"]
     ),
     // Loupe: the Vortex extension's Rust static library, built against this tree
-    // (see Vortex/README.md). Local until it is published.
+    // (see Vortex/README.md). It is over GitHub's file limit, so it ships as a release asset.
     .binaryTarget(
       name: "VortexDuckDB",
-      path: "Vortex/VortexDuckDB.xcframework"
+      url: "https://github.com/multiplegeorges/duckdb-swift/releases/download/vortex-b25d855-duckdb-2.0.1/VortexDuckDB.xcframework.zip",
+      checksum: "1fd18a07478956a469a9673f37e547c6b71bbd186fde2def71d31c782c0615fd"
     ),
     .target(
       name: "Cduckdb",
